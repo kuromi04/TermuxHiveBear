@@ -1,8 +1,11 @@
+#![allow(clippy::double_must_use)]
+
 pub mod backend;
 pub mod config;
 pub mod discovery;
 pub mod error;
 pub mod identity;
+pub mod karma;
 pub mod nat;
 pub mod node;
 pub mod peer;

@@ -13,16 +13,18 @@ pub struct HuggingFaceSource {
 /// HuggingFace API model response (subset of fields).
 #[derive(Debug, Deserialize)]
 struct HfModelResponse {
-    #[serde(rename = "modelId", alias = "id")]
-    model_id: String,
     #[serde(default)]
-    tags: Vec<String>,
+    id: Option<String>,
+    #[serde(rename = "modelId", default)]
+    model_id: Option<String>,
     #[serde(default)]
-    downloads: u64,
+    tags: Option<Vec<String>>,
     #[serde(default)]
-    likes: u64,
+    downloads: Option<u64>,
     #[serde(default)]
-    siblings: Vec<HfSibling>,
+    likes: Option<u64>,
+    #[serde(default)]
+    siblings: Option<Vec<HfSibling>>,
     #[serde(rename = "lastModified", default)]
     last_modified: Option<String>,
 }
@@ -145,8 +147,12 @@ impl HuggingFaceSource {
 
         let files: Vec<RemoteFile> = model
             .siblings
+            .unwrap_or_default()
             .into_iter()
-            .filter(|s| s.filename.ends_with(".gguf"))
+            .filter(|s| {
+                let lower = s.filename.to_lowercase();
+                lower.ends_with(".gguf") && !lower.contains("mmproj") && !lower.contains("imatrix")
+            })
             .map(|s| {
                 let quantization = parse_quantization_from_filename(&s.filename);
                 let download_url = format!(
@@ -169,18 +175,20 @@ impl HuggingFaceSource {
 
 /// Convert a HuggingFace API response into our ModelMetadata.
 fn hf_to_metadata(model: HfModelResponse) -> ModelMetadata {
-    let name = model
-        .model_id
-        .rsplit('/')
-        .next()
-        .unwrap_or(&model.model_id)
-        .to_string();
+    let raw_id = model
+        .id
+        .or(model.model_id)
+        .unwrap_or_else(|| "unknown-model".to_string());
+
+    let name = raw_id.rsplit('/').next().unwrap_or(&raw_id).to_string();
+
+    let tags = model.tags.clone().unwrap_or_default();
 
     // Try to extract param count from tags or name
-    let params = extract_param_count(&name, &model.tags);
+    let params = extract_param_count(&name, &tags);
 
     // Guess category from tags
-    let category = guess_category(&model.tags);
+    let category = guess_category(&tags);
 
     let last_modified = model
         .last_modified
@@ -196,15 +204,15 @@ fn hf_to_metadata(model: HfModelResponse) -> ModelMetadata {
         quality_score: 0.0,
         category,
         source: ModelSource::HuggingFace {
-            repo_id: model.model_id.clone(),
+            repo_id: raw_id.clone(),
             revision: None,
         },
-        huggingface_id: Some(model.model_id),
+        huggingface_id: Some(raw_id),
         installed: None,
         description: None,
-        tags: model.tags,
-        downloads_count: Some(model.downloads),
-        likes_count: Some(model.likes),
+        tags: model.tags.unwrap_or_default(),
+        downloads_count: model.downloads,
+        likes_count: model.likes,
         last_modified,
     }
 }
@@ -238,9 +246,16 @@ fn extract_param_count(name: &str, tags: &[String]) -> f64 {
         ("7b", 7.0),
         ("2.7b", 2.7),
         ("3b", 3.0),
+        ("1.7b", 1.7),
         ("1.5b", 1.5),
+        ("1.1b", 1.1),
         ("2b", 2.0),
+        ("0.6b", 0.6),
         ("0.5b", 0.5),
+        ("500m", 0.5),
+        ("0.36b", 0.36),
+        ("360m", 0.36),
+        ("135m", 0.135),
         ("1b", 1.0),
     ];
 
@@ -413,14 +428,15 @@ mod tests {
     #[test]
     fn test_hf_to_metadata() {
         let response = HfModelResponse {
-            model_id: "bartowski/Meta-Llama-3.1-8B-Instruct-GGUF".into(),
-            tags: vec!["gguf".into(), "llama".into()],
-            downloads: 50000,
-            likes: 200,
-            siblings: vec![HfSibling {
+            id: None,
+            model_id: Some("bartowski/Meta-Llama-3.1-8B-Instruct-GGUF".into()),
+            tags: Some(vec!["gguf".into(), "llama".into()]),
+            downloads: Some(50000),
+            likes: Some(200),
+            siblings: Some(vec![HfSibling {
                 filename: "Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf".into(),
                 size: Some(4_500_000_000),
-            }],
+            }]),
             last_modified: None,
         };
 

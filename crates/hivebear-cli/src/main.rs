@@ -240,7 +240,7 @@ enum Commands {
         model: Option<String>,
 
         /// Coordinator server URL
-        #[arg(long, default_value = "http://localhost:7879")]
+        #[arg(long, default_value = "https://34-63-209-220.sslip.io")]
         coordinator: String,
     },
 
@@ -354,6 +354,10 @@ enum MeshAction {
         /// Model file path or installed model ID
         model: String,
 
+        /// Direct peer socket address to connect to (e.g. 192.168.1.15:7878 or 192.168.1.15)
+        #[arg(long)]
+        peer: Option<String>,
+
         /// Single prompt (non-interactive mode)
         #[arg(long)]
         prompt: Option<String>,
@@ -365,10 +369,6 @@ enum MeshAction {
         /// Temperature for sampling
         #[arg(long, default_value = "0.7")]
         temperature: f32,
-
-        /// Direct peer address to connect to (IP:PORT)
-        #[arg(long)]
-        peer: Option<String>,
     },
 
     /// Leave the mesh
@@ -431,6 +431,11 @@ fn maybe_start_mesh(
         format!("0.0.0.0:{}", config.mesh.port).parse().unwrap();
     let total_vram: u64 = hw.gpus.iter().map(|g| g.vram_bytes).sum();
 
+    let mut advertise_addr = listen_addr;
+    if let Some(ip) = hivebear_mesh::nat::discover_local_ip() {
+        advertise_addr.set_ip(ip);
+    }
+
     let local_info = hivebear_mesh::PeerInfo {
         node_id: node.local_id.clone(),
         hardware: hw.clone(),
@@ -440,7 +445,7 @@ fn maybe_start_mesh(
         latency_ms: None,
         tier,
         reputation_score: 1.0,
-        addr: listen_addr,
+        addr: advertise_addr,
         external_addr: None,
         nat_type: hivebear_mesh::NatType::Unknown,
         latency_map: std::collections::HashMap::new(),
@@ -1939,16 +1944,23 @@ async fn cmd_mesh(action: MeshAction) {
             };
 
             let security_mode = hivebear_mesh::MeshSecurityMode::default();
-            let transport = Arc::new(hivebear_mesh::transport::quic::QuicTransport::new(
-                identity.node_id.clone(),
-                security_mode,
-                None,
-            ));
-            let discovery = Arc::new(
+            let transport: Arc<dyn hivebear_mesh::transport::MeshTransport> =
+                Arc::new(hivebear_mesh::transport::quic::QuicTransport::new(
+                    identity.node_id.clone(),
+                    security_mode,
+                    None,
+                ));
+            let coordinator = Arc::new(
                 hivebear_mesh::discovery::server::CoordinationServerClient::new(
                     config.mesh.coordination_server.clone(),
                 ),
             );
+            let mut composite =
+                hivebear_mesh::discovery::composite::CompositeDiscovery::new(coordinator);
+            composite.add_source(Arc::new(hivebear_mesh::discovery::lan::LanDiscovery::new(
+                hivebear_mesh::discovery::lan::LAN_DISCOVERY_PORT,
+            )));
+            let discovery: Arc<dyn hivebear_mesh::discovery::PeerDiscovery> = Arc::new(composite);
 
             let reputation_path = Some(paths.data_dir.join("reputation.json"));
             let node = Arc::new(hivebear_mesh::MeshNode::with_identity(
@@ -1960,6 +1972,43 @@ async fn cmd_mesh(action: MeshAction) {
             ));
 
             let listen_addr: std::net::SocketAddr = format!("0.0.0.0:{port}").parse().unwrap();
+            let mut advertise_addr = listen_addr;
+            if let Some(ip) = hivebear_mesh::nat::discover_local_ip() {
+                advertise_addr.set_ip(ip);
+            }
+
+            // Detect and auto-load an installed local model so `hivebear mesh start` can serve P2P inference
+            let mut serving_model_id: Option<String> = None;
+            let mut loaded_worker: Option<(
+                Arc<Orchestrator>,
+                Arc<hivebear_inference::ModelHandle>,
+                String,
+            )> = None;
+            if let Ok(registry) = hivebear_registry::Registry::new(&config, &paths).await {
+                let models = registry.list_installed().await;
+                if let Some(first) = models.first() {
+                    if let Some(ref inst) = first.installed {
+                        let model_label = if !first.name.trim().is_empty() {
+                            first.name.clone()
+                        } else {
+                            first.id.clone()
+                        };
+                        serving_model_id = Some(model_label.clone());
+                        let orch = Arc::new(create_orchestrator(hw.clone()));
+                        let load_cfg = LoadConfig {
+                            context_length: 4096,
+                            offload: hivebear_inference::OffloadConfig {
+                                auto: true,
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        };
+                        if let Ok(handle) = orch.load(&inst.path, &load_cfg).await {
+                            loaded_worker = Some((orch, Arc::new(handle), model_label));
+                        }
+                    }
+                }
+            }
 
             let local_info = hivebear_mesh::PeerInfo {
                 node_id: node.local_id.clone(),
@@ -1970,11 +2019,11 @@ async fn cmd_mesh(action: MeshAction) {
                 latency_ms: None,
                 tier,
                 reputation_score: 1.0,
-                addr: listen_addr,
+                addr: advertise_addr,
                 external_addr: None,
                 nat_type: hivebear_mesh::nat::NatType::Unknown,
                 latency_map: std::collections::HashMap::new(),
-                serving_model_id: None,
+                serving_model_id: serving_model_id.clone(),
                 swarm_id: None,
                 draft_capability: None,
             };
@@ -1983,6 +2032,28 @@ async fn cmd_mesh(action: MeshAction) {
                 Ok(()) => {
                     // Start background maintenance (heartbeat, discovery, health checks)
                     node.start_maintenance();
+
+                    if let Some((orch, handle, model_label)) = loaded_worker {
+                        let handler = Arc::new(CliInferenceHandler {
+                            orchestrator: orch.clone(),
+                            handle,
+                            model_name: model_label.clone(),
+                        });
+                        let pipeline_h = Arc::new(pipeline_handler::CliPipelineHandler::new(orch));
+                        let daemon =
+                            hivebear_mesh::pipeline::daemon::MeshWorkerDaemon::with_pipeline(
+                                handler,
+                                transport.clone(),
+                                pipeline_h,
+                            );
+                        tokio::spawn(async move {
+                            daemon.run().await;
+                        });
+                        println!(
+                            "{}",
+                            format!("Serving model over Mesh: {model_label}").cyan()
+                        );
+                    }
 
                     println!(
                         "{}",
@@ -2075,12 +2146,12 @@ async fn cmd_mesh(action: MeshAction) {
         }
         MeshAction::Run {
             model,
+            peer,
             prompt,
             context_length,
             temperature,
-            peer,
         } => {
-            cmd_mesh_run(model, prompt, context_length, temperature, peer, hw).await;
+            cmd_mesh_run(model, peer, prompt, context_length, temperature, hw).await;
         }
         MeshAction::Stop => {
             println!("Sending stop signal to running mesh node...");
@@ -2106,6 +2177,7 @@ async fn cmd_mesh(action: MeshAction) {
 struct CliInferenceHandler {
     orchestrator: std::sync::Arc<Orchestrator>,
     handle: std::sync::Arc<hivebear_inference::ModelHandle>,
+    model_name: String,
 }
 
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
@@ -2121,17 +2193,22 @@ impl hivebear_mesh::MeshInferenceHandler for CliInferenceHandler {
         std::pin::Pin<Box<dyn futures::Stream<Item = std::result::Result<String, String>> + Send>>,
         String,
     > {
+        if model_id == "__probe__" || max_tokens == 0 {
+            let info = self.model_name.clone();
+            return Ok(Box::pin(futures::stream::once(async move { Ok(info) })));
+        }
+
         let messages: Vec<ChatMessage> =
             serde_json::from_str(messages_json).map_err(|e| format!("Bad messages JSON: {e}"))?;
 
         let req = GenerateRequest {
             messages,
-            max_tokens,
+            max_tokens: max_tokens.max(1),
             sampling: SamplingParams {
                 temperature,
                 ..Default::default()
             },
-            model_name: Some(model_id.to_string()),
+            model_name: Some(self.model_name.clone()),
             ..Default::default()
         };
 
@@ -2156,72 +2233,114 @@ impl hivebear_mesh::MeshInferenceHandler for CliInferenceHandler {
 
 async fn cmd_mesh_run(
     model: String,
+    peer_override: Option<String>,
     prompt: Option<String>,
     context_length: u32,
     temperature: f32,
-    peer_override: Option<String>,
     hw: hivebear_core::HardwareProfile,
 ) {
     use std::io::Write;
-    use std::net::SocketAddr;
-    use std::path::Path;
     use std::sync::Arc;
 
-    // Resolve the model (file path or registry ID)
-    let model_path_str = registry_commands::resolve_model(&model, &hw).await;
-    let model_path = Path::new(&model_path_str);
+    // Use requested model name or registry ID (does not need to exist locally for mesh offloading)
+    let target_model_id = model.clone();
 
-    if peer_override.is_none() && !model_path.exists() {
-        eprintln!(
-            "{}: Model not found at '{}'",
-            "Error".red().bold(),
-            model_path_str
-        );
-        eprintln!(
-            "{}",
-            "Install a model first or specify a remote --peer <IP:PORT>".dimmed()
-        );
-        return;
-    }
-
-    // ── Determine peer address ─────────────────────────────────────
-
-    let peer_addr_opt: Option<SocketAddr> = if let Some(ref peer_str) = peer_override {
-        match peer_str.parse::<SocketAddr>() {
-            Ok(addr) => Some(addr),
-            Err(e) => {
-                eprintln!(
-                    "{}: Invalid peer address '{}': {e}",
-                    "Error".red().bold(),
-                    peer_str
-                );
-                return;
-            }
+    // ── Resolve target peer address ─────────────────────────────────
+    let config = hivebear_core::Config::load();
+    let candidate_addrs: Vec<std::net::SocketAddr> = if let Some(ref peer_str) = peer_override {
+        let addr_str = if peer_str.contains(':') {
+            peer_str.clone()
+        } else {
+            format!("{peer_str}:7878")
+        };
+        match addr_str.parse() {
+            Ok(sa) => vec![sa],
+            Err(_) => match tokio::net::lookup_host(&addr_str).await {
+                Ok(addrs) => {
+                    let list: Vec<std::net::SocketAddr> = addrs.collect();
+                    if list.is_empty() {
+                        eprintln!(
+                            "{}: Could not resolve peer address '{}'",
+                            "Error".red().bold(),
+                            peer_str
+                        );
+                        return;
+                    }
+                    list
+                }
+                Err(e) => {
+                    eprintln!(
+                        "{}: Invalid peer address '{}': {e}",
+                        "Error".red().bold(),
+                        peer_str
+                    );
+                    return;
+                }
+            },
         }
     } else {
-        let config = hivebear_core::Config::load();
-        let discovery = Arc::new(
+        use hivebear_mesh::discovery::PeerDiscovery;
+        let coordinator = Arc::new(
             hivebear_mesh::discovery::server::CoordinationServerClient::new(
                 config.mesh.coordination_server.clone(),
             ),
         );
-        let peers = discovery.find_peers("", 0).await.unwrap_or_default();
-
-        if !peers.is_empty() {
-            println!(
-                "{} {} peer(s) available — routing inference to best peer",
-                "Mesh:".bold().magenta(),
-                peers.len()
-            );
-
-            let best_peer = &peers[0];
-            Some(best_peer.external_addr.unwrap_or(best_peer.addr))
-        } else {
-            None
+        let lan = Arc::new(hivebear_mesh::discovery::lan::LanDiscovery::new(
+            hivebear_mesh::discovery::lan::LAN_DISCOVERY_PORT,
+        ));
+        let mut peers = lan.find_peers("", 0).await.unwrap_or_default();
+        if let Ok(coord_peers) = coordinator.find_peers("", 0).await {
+            for cp in coord_peers {
+                if !peers.iter().any(|p| p.node_id == cp.node_id) {
+                    peers.push(cp);
+                }
+            }
         }
+        if peers.is_empty() {
+            eprintln!(
+                "{}: No active peers found on LAN or coordinator ({}).\n\
+                 Tip: Start your PC contributor node (`hivebear contribute` or enable Mesh in Desktop), or connect directly using `--peer <IP>:<PORT>`.",
+                "Mesh".bold().yellow(),
+                config.mesh.coordination_server
+            );
+            return;
+        }
+
+        println!(
+            "{} {} peer(s) available on Mesh — routing to best peer",
+            "Mesh:".bold().magenta(),
+            peers.len()
+        );
+
+        // Prefer a peer advertising the target model (or any model if remote_model/auto)
+        let matching = peers.iter().find(|p| {
+            p.serving_model_id
+                .as_ref()
+                .map(|m| {
+                    target_model_id == "remote_model"
+                        || target_model_id == "auto"
+                        || m.to_lowercase().contains(&target_model_id.to_lowercase())
+                        || target_model_id.to_lowercase().contains(&m.to_lowercase())
+                })
+                .unwrap_or(false)
+        });
+        let chosen = matching.unwrap_or(&peers[0]);
+        let mut addrs = Vec::new();
+        if !chosen.addr.ip().is_unspecified() && !chosen.addr.ip().is_loopback() {
+            addrs.push(chosen.addr);
+        }
+        if let Some(ext) = chosen.external_addr {
+            if !addrs.contains(&ext) {
+                addrs.push(ext);
+            }
+        }
+        if addrs.is_empty() {
+            addrs.push(chosen.addr);
+        }
+        addrs
     };
 
-    if let Some(peer_addr) = peer_addr_opt {
+    if !candidate_addrs.is_empty() {
         // Create identity and QUIC transport for the client side
         let paths = hivebear_core::config::paths::AppPaths::new();
         let identity_path = paths.data_dir.join("node_identity.key");
@@ -2235,9 +2354,24 @@ async fn cmd_mesh_run(
                 None,
             ));
 
-        // Connect to the peer
-        match transport.connect(peer_addr).await {
-            Ok(peer_id) => {
+        // Connect to the first reachable candidate peer address (LAN first, then external)
+        let mut connected: Option<(hivebear_mesh::NodeId, std::net::SocketAddr)> = None;
+        let mut last_err = None;
+        for addr in &candidate_addrs {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), transport.connect(*addr))
+                .await
+            {
+                Ok(Ok(peer_id)) => {
+                    connected = Some((peer_id, *addr));
+                    break;
+                }
+                Ok(Err(e)) => last_err = Some(e.to_string()),
+                Err(_) => last_err = Some(format!("Connection timed out to {addr}")),
+            }
+        }
+
+        match connected {
+            Some((peer_id, peer_addr)) => {
                 println!(
                     "{} Connected to peer {} at {}",
                     "Mesh:".bold().magenta(),
@@ -2295,12 +2429,14 @@ async fn cmd_mesh_run(
 
                         // Stream tokens back
                         let mut response_text = String::new();
+                        let mut tokens_received: u64 = 0;
                         loop {
                             match transport.recv().await {
                                 Ok((_from, hivebear_mesh::transport::protocol::MeshMessage::InferenceToken {
                                     text, is_done, ..
                                 })) => {
                                     if is_done { break; }
+                                    tokens_received = tokens_received.saturating_add(1);
                                     print!("{}", text);
                                     std::io::stdout().flush().ok();
                                     response_text.push_str(&text);
@@ -2329,6 +2465,27 @@ async fn cmd_mesh_run(
                         println!();
                         println!();
 
+                        if tokens_received > 0 && identity.node_id != peer_id {
+                            let coord_url = hivebear_core::config::Config::load()
+                                .mesh
+                                .coordination_server;
+                            if !coord_url.trim().is_empty() {
+                                let receipt = hivebear_mesh::karma::WorkReceipt::sign(
+                                    &identity,
+                                    peer_id.to_hex(),
+                                    tokens_received,
+                                    hivebear_mesh::karma::is_lan_addr(peer_addr),
+                                );
+                                tokio::spawn(async move {
+                                    let client =
+                                        hivebear_mesh::discovery::server::CoordinationServerClient::new(
+                                            coord_url,
+                                        );
+                                    let _ = client.claim_karma_receipt(&receipt).await;
+                                });
+                            }
+                        }
+
                         if !response_text.is_empty() {
                             history.push(ChatMessage::assistant(response_text));
                         }
@@ -2352,12 +2509,14 @@ async fn cmd_mesh_run(
                     eprintln!("{}: {e}", "Failed to send request".red());
                 } else {
                     // Stream tokens
+                    let mut tokens_received: u64 = 0;
                     loop {
                         match transport.recv().await {
                             Ok((_from, hivebear_mesh::transport::protocol::MeshMessage::InferenceToken {
                                 text, is_done, ..
                             })) => {
                                 if is_done { break; }
+                                tokens_received = tokens_received.saturating_add(1);
                                 print!("{}", text);
                                 std::io::stdout().flush().ok();
                             }
@@ -2377,13 +2536,58 @@ async fn cmd_mesh_run(
                         }
                     }
                     println!();
+                    if tokens_received > 0 && identity.node_id != peer_id {
+                        let coord_url = hivebear_core::config::Config::load()
+                            .mesh
+                            .coordination_server;
+                        if !coord_url.trim().is_empty() {
+                            let receipt = hivebear_mesh::karma::WorkReceipt::sign(
+                                &identity,
+                                peer_id.to_hex(),
+                                tokens_received,
+                                hivebear_mesh::karma::is_lan_addr(peer_addr),
+                            );
+                            let client =
+                                hivebear_mesh::discovery::server::CoordinationServerClient::new(
+                                    coord_url,
+                                );
+                            let _ = tokio::time::timeout(
+                                std::time::Duration::from_secs(3),
+                                client.claim_karma_receipt(&receipt),
+                            )
+                            .await;
+                        }
+                    }
                 }
 
                 return;
             }
-            Err(e) => {
+            None => {
+                let err_msg =
+                    last_err.unwrap_or_else(|| "unreachable or connection timed out".to_string());
+                if let Some(ref peer_str) = peer_override {
+                    eprintln!(
+                        "{}: Failed to connect to remote mesh peer at '{}': {err_msg}",
+                        "Error".red().bold(),
+                        peer_str
+                    );
+                    eprintln!(
+                        "Tip: Verify that HiveBear is running on your PC with 'P2P Mesh' enabled (port 7878 UDP) and that both devices are on the same WiFi network."
+                    );
+                    return;
+                }
+                if target_model_id == "remote_model" || target_model_id == "auto" {
+                    eprintln!(
+                        "{}: No remote mesh peer answered ({err_msg}).",
+                        "Error".red().bold()
+                    );
+                    eprintln!(
+                        "Tip: Check your PC IP and run: hivebear mesh run remote_model --peer <PC_IP>:7878"
+                    );
+                    return;
+                }
                 println!(
-                    "{} Failed to connect to peer: {e}. Falling back to local inference.",
+                    "{} Failed to connect to peer ({err_msg}). Falling back to local inference.",
                     "Mesh:".yellow()
                 );
             }
@@ -2394,6 +2598,18 @@ async fn cmd_mesh_run(
 
     println!("{}", "Running locally (no mesh peers available).".yellow());
     println!();
+
+    let model_path_str = registry_commands::resolve_model(&model, &hw).await;
+    let model_path = std::path::Path::new(&model_path_str);
+    if !model_path.exists() {
+        eprintln!(
+            "{}: Model not found at '{}'. Install it first with 'hivebear install {}'",
+            "Error".red().bold(),
+            model_path_str,
+            model,
+        );
+        return;
+    }
 
     let orchestrator = create_orchestrator(hw.clone());
 
@@ -2430,6 +2646,7 @@ async fn cmd_mesh_run(
     let _handler = Arc::new(CliInferenceHandler {
         orchestrator: Arc::new(create_orchestrator(hw)),
         handle: Arc::new(handle.clone()),
+        model_name: model.clone(),
     });
 
     if let Some(prompt_text) = prompt {
@@ -2573,8 +2790,23 @@ async fn cmd_contribute(port: u16, model_override: Option<String>, coordinator_u
     );
     println!();
 
-    // Step 2: Determine model
-    let model_id = model_override.unwrap_or_else(|| plan.recommended_model.clone());
+    // Step 2: Determine model (fall back to any installed local model if recommended is not installed)
+    let mut model_id = model_override
+        .clone()
+        .unwrap_or_else(|| plan.recommended_model.clone());
+    if model_override.is_none() {
+        let candidate_path = registry_commands::resolve_model(&model_id, &hw).await;
+        if !std::path::Path::new(&candidate_path).exists() {
+            let config = hivebear_core::Config::load();
+            let paths = hivebear_core::AppPaths::new();
+            if let Ok(registry) = hivebear_registry::Registry::new(&config, &paths).await {
+                let installed = registry.list_installed().await;
+                if let Some(first) = installed.first() {
+                    model_id = first.id.clone();
+                }
+            }
+        }
+    }
     println!("{}", "Step 2/4: Selecting model...".cyan());
     println!(
         "  {} {} ({})",
@@ -2592,8 +2824,12 @@ async fn cmd_contribute(port: u16, model_override: Option<String>, coordinator_u
 
     // Step 3: Connect to coordinator and matchmake
     println!("{}", "Step 3/4: Connecting to network...".cyan());
-    let coordinator =
-        hivebear_mesh::discovery::server::CoordinationServerClient::new(coordinator_url.clone());
+    let coordinator = std::sync::Arc::new(
+        hivebear_mesh::discovery::server::CoordinationServerClient::new(coordinator_url.clone()),
+    );
+    let lan_discovery = std::sync::Arc::new(hivebear_mesh::discovery::lan::LanDiscovery::new(
+        hivebear_mesh::discovery::lan::LAN_DISCOVERY_PORT,
+    ));
 
     let identity_path = hivebear_core::AppPaths::new()
         .data_dir
@@ -2602,6 +2838,19 @@ async fn cmd_contribute(port: u16, model_override: Option<String>, coordinator_u
         .unwrap_or_else(|_| hivebear_mesh::NodeIdentity::generate());
     let node_id_hex = identity.node_id.to_hex();
     let listen_addr: std::net::SocketAddr = format!("0.0.0.0:{port}").parse().unwrap();
+    let mut advertise_addr = listen_addr;
+    if let Some(ip) = hivebear_mesh::nat::discover_local_ip() {
+        advertise_addr.set_ip(ip);
+    }
+    // Discover external STUN address
+    let mut external_addr = None;
+    if let Ok(ext) =
+        hivebear_mesh::nat::stun::discover_external_addr("stun.l.google.com:19302").await
+    {
+        external_addr = Some(ext);
+        println!("  {} {}", "STUN External IP:".bold(), ext);
+    }
+
     let local_info = hivebear_mesh::PeerInfo {
         node_id: identity.node_id.clone(),
         hardware: hw.clone(),
@@ -2611,8 +2860,8 @@ async fn cmd_contribute(port: u16, model_override: Option<String>, coordinator_u
         latency_ms: None,
         tier: hivebear_mesh::MeshTier::Free,
         reputation_score: 1.0,
-        addr: listen_addr,
-        external_addr: None,
+        addr: advertise_addr,
+        external_addr,
         nat_type: hivebear_mesh::NatType::Unknown,
         latency_map: std::collections::HashMap::new(),
         serving_model_id: Some(model_id.clone()),
@@ -2627,6 +2876,30 @@ async fn cmd_contribute(port: u16, model_override: Option<String>, coordinator_u
         );
         eprintln!("{}", "Running in standalone mode.".dimmed());
     }
+    {
+        use hivebear_mesh::discovery::PeerDiscovery;
+        let _ = lan_discovery.register(&local_info).await;
+    }
+
+    // Spawn continuous heartbeat task (every 25s) so the coordinator does not prune the node after 60s
+    let hb_cancel = std::sync::Arc::new(tokio::sync::Notify::new());
+    let hb_cancel_clone = hb_cancel.clone();
+    let hb_coord = coordinator.clone();
+    let hb_lan = lan_discovery.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(25));
+        interval.tick().await; // skip initial immediate tick
+        loop {
+            tokio::select! {
+                _ = hb_cancel_clone.notified() => break,
+                _ = interval.tick() => {
+                    use hivebear_mesh::discovery::PeerDiscovery;
+                    let _ = hb_coord.heartbeat().await;
+                    let _ = hb_lan.heartbeat().await;
+                }
+            }
+        }
+    });
 
     // Try matchmaking
     let matchmake_result = coordinator
@@ -2739,6 +3012,7 @@ async fn cmd_contribute(port: u16, model_override: Option<String>, coordinator_u
     let handler = std::sync::Arc::new(CliInferenceHandler {
         orchestrator: orchestrator.clone(),
         handle: handle.clone(),
+        model_name: model_id.clone(),
     });
 
     // Create QUIC transport and start listening
@@ -2760,12 +3034,13 @@ async fn cmd_contribute(port: u16, model_override: Option<String>, coordinator_u
         orchestrator.clone(),
     ));
 
-    // Start the worker daemon with pipeline support
+    // Start the worker daemon with pipeline support and Karma priority queue
     let daemon = hivebear_mesh::pipeline::daemon::MeshWorkerDaemon::with_pipeline(
         handler,
         transport.clone(),
         pipeline_h,
-    );
+    )
+    .with_coordinator(coordinator.base_url());
     tokio::spawn(async move {
         daemon.run().await;
     });
@@ -2776,6 +3051,21 @@ async fn cmd_contribute(port: u16, model_override: Option<String>, coordinator_u
         port
     );
     println!();
+
+    // Fetch live Karma balance
+    let karma_balance = coordinator
+        .get_karma_balance(&node_id_hex)
+        .await
+        .unwrap_or(0);
+    let karma_tier = match hivebear_mesh::karma::KarmaTier::from_balance(karma_balance) {
+        hivebear_mesh::karma::KarmaTier::VipAlpha => {
+            "VIP_ALPHA (Priority Queue: Tier 1)".cyan().bold()
+        }
+        hivebear_mesh::karma::KarmaTier::Contributor => {
+            "CONTRIBUTOR (Priority Queue: Tier 2)".green()
+        }
+        hivebear_mesh::karma::KarmaTier::Community => "COMMUNITY (Standard Queue)".dimmed(),
+    };
 
     // Print the live dashboard
     println!("{}", "━".repeat(52).dimmed());
@@ -2795,6 +3085,12 @@ async fn cmd_contribute(port: u16, model_override: Option<String>, coordinator_u
         "Contributing:".bold(),
         plan.estimated_tflops
     );
+    println!(
+        "  {} {} pts [{}]",
+        "Karma Balance:".bold(),
+        karma_balance,
+        karma_tier
+    );
     println!();
     println!(
         "  {}",
@@ -2809,6 +3105,8 @@ async fn cmd_contribute(port: u16, model_override: Option<String>, coordinator_u
         .await
         .expect("Failed to listen for ctrl+c");
 
+    hb_cancel.notify_one();
+
     println!();
     println!("{}", "Stopping contribution...".yellow());
 
@@ -2822,6 +3120,7 @@ async fn cmd_contribute(port: u16, model_override: Option<String>, coordinator_u
     println!("{}", "Contribution stopped. Thank you!".green());
 }
 
+#[cfg(not(target_os = "android"))]
 async fn cmd_update(check_only: bool) {
     use self_update::backends::github::Update;
 
@@ -2910,6 +3209,15 @@ async fn cmd_update(check_only: bool) {
             std::process::exit(1);
         }
     }
+}
+
+#[cfg(target_os = "android")]
+async fn cmd_update(_check_only: bool) {
+    let current_version = env!("CARGO_PKG_VERSION");
+    println!("\n{}", "  HiveBear Update  ".bold().white().on_blue());
+    println!();
+    println!("Current version: {}", current_version.bold());
+    println!("On Android/Termux, updates are managed via git or TermuxHiveBear menu (option 11).");
 }
 
 async fn cmd_uninstall(purge: bool, yes: bool) {

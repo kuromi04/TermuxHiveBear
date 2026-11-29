@@ -460,7 +460,12 @@ show_menu() {
             else
                 echo "🔄 Checking for TermuxHiveBear updates..."
             fi
-            cd "$(dirname "$(realpath "$0")")" && git pull && bash install.sh
+            SCRIPT_PARENT="$(dirname "$(realpath "$0" 2>/dev/null || echo "$0")")"
+            if [ -d "$SCRIPT_PARENT/.git" ]; then
+                (cd "$SCRIPT_PARENT" && git pull && bash install.sh)
+            else
+                curl -fsSL https://raw.githubusercontent.com/kuromi04/TermuxHiveBear/refs/heads/main/install.sh | bash
+            fi
             echo ""
             read -p " Pulsa ENTER para continuar / Press ENTER to continue..."
             show_menu
@@ -469,8 +474,10 @@ show_menu() {
             CONFIG_FILE="$HOME/.config/hivebear/config.toml"
             if [ ! -f "$CONFIG_FILE" ]; then
                 hivebear config reset >/dev/null 2>&1 || true
-            elif grep -q "34.66.188.245" "$CONFIG_FILE" 2>/dev/null; then
-                sed -i 's/34\.66\.188\.245/34.63.209.220/g' "$CONFIG_FILE" 2>/dev/null || true
+            elif grep -Eq "34\.66\.188\.245|http://34\.63\.209\.220" "$CONFIG_FILE" 2>/dev/null; then
+                sed -i 's|http://34\.66\.188\.245|https://34-63-209-220.sslip.io|g' "$CONFIG_FILE" 2>/dev/null || true
+                sed -i 's|http://34\.63\.209\.220|https://34-63-209-220.sslip.io|g' "$CONFIG_FILE" 2>/dev/null || true
+                sed -i 's|34\.66\.188\.245|34-63-209-220.sslip.io|g' "$CONFIG_FILE" 2>/dev/null || true
             fi
 
             if [ "$LANG_MODE" = "ES" ]; then
@@ -480,6 +487,7 @@ show_menu() {
                 echo " 3. Prestar CPU a la red (contribute)"
                 echo " 4. Ver estado de la red (status)"
                 echo " 5. Compartir modelo vía web (share)"
+                echo " 6. ⚖️ Ver Ranking Karma en vivo (https://34-63-209-220.sslip.io)"
                 echo " 0. Volver al menú principal"
                 read -p " Elige una opción: " sub_choice
                 case $sub_choice in
@@ -515,6 +523,12 @@ show_menu() {
                         read -p "Presiona Enter..." 
                         ;;
                     5) hivebear share ;;
+                    6)
+                        echo -e "\e[1;33m⚖️ Consultando Coordinador HTTPS (https://34-63-209-220.sslip.io/dashboard)...\e[0m"
+                        curl -fsSL "https://34-63-209-220.sslip.io/dashboard" || echo "Error al consultar el coordinador"
+                        echo ""
+                        read -p "Presiona Enter para continuar..."
+                        ;;
                     *) echo "Opción inválida" ;;
                 esac
             else

@@ -4,7 +4,10 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use candle_core::{quantized::gguf_file, DType, Device, IndexOp, Tensor};
-use candle_transformers::models::quantized_llama::ModelWeights;
+use candle_transformers::models::{
+    quantized_llama::ModelWeights as LlamaWeights, quantized_phi3::ModelWeights as Phi3Weights,
+    quantized_qwen2::ModelWeights as Qwen2Weights,
+};
 
 use crate::chat_template;
 use crate::engine::candle_pipeline::SplittableLlama;
@@ -14,11 +17,19 @@ use hivebear_core::types::{InferenceEngine, ModelFormat};
 
 use super::{InferenceBackend, TokenStream};
 
+/// Supported quantized GGUF model architectures in the Candle backend.
+enum CandleWeights {
+    Llama(LlamaWeights),
+    Qwen2(Mutex<Qwen2Weights>),
+    Phi3(Phi3Weights),
+}
+
 /// Internal state for a loaded Candle model.
 struct LoadedModel {
-    weights: ModelWeights,
+    weights: CandleWeights,
     tokenizer: tokenizers::Tokenizer,
     device: Device,
+    eos_token_id: Option<u32>,
 }
 
 // Candle models are Send+Sync when using CPU device
@@ -108,28 +119,81 @@ impl InferenceBackend for CandleBackend {
                 InferenceError::LoadError(format!("Failed to open model file: {e}"))
             })?;
 
-            let content = gguf_file::Content::read(&mut file).map_err(|e| {
+            let mut content = gguf_file::Content::read(&mut file).map_err(|e| {
                 InferenceError::LoadError(format!("Failed to read GGUF content: {e}"))
             })?;
 
-            // Load tokenizer from same directory
+            // Load tokenizer from same directory, or synthesize it directly from GGUF metadata
             let model_dir = path.parent().unwrap_or(Path::new("."));
             let tokenizer_path = model_dir.join("tokenizer.json");
             let tokenizer = if tokenizer_path.exists() {
-                tokenizers::Tokenizer::from_file(&tokenizer_path).map_err(|e| {
-                    InferenceError::LoadError(format!("Failed to load tokenizer: {e}"))
-                })?
+                match tokenizers::Tokenizer::from_file(&tokenizer_path) {
+                    Ok(tok) => tok,
+                    Err(e) => {
+                        tracing::warn!(
+                            "Existing tokenizer.json at {} failed to parse ({e}), reconstructing from GGUF",
+                            tokenizer_path.display()
+                        );
+                        build_tokenizer_from_gguf(&content, Some(&tokenizer_path)).ok_or_else(
+                            || InferenceError::LoadError(format!("Failed to load tokenizer: {e}")),
+                        )?
+                    }
+                }
+            } else if std::env::var_os("HIVEBEAR_TEST_GGUF_NO_TOKENIZER").is_none()
+                && std::env::var_os("HIVEBEAR_TEST_GGUF").is_none()
+            {
+                if let Some(tok) = build_tokenizer_from_gguf(&content, Some(&tokenizer_path)) {
+                    tracing::info!(
+                        "Synthesized tokenizer.json directly from GGUF metadata at {}",
+                        tokenizer_path.display()
+                    );
+                    tok
+                } else {
+                    return Err(InferenceError::LoadError(format!(
+                        "tokenizer.json is missing from {}. The Candle backend (used on mobile \
+                         and as the pure-Rust fallback) cannot read a GGUF without it. \
+                         Reload this model so HiveBear can fetch the tokenizer, or place the \
+                         HuggingFace tokenizer.json next to the .gguf file.",
+                        model_dir.display()
+                    )));
+                }
             } else {
                 return Err(InferenceError::LoadError(format!(
-                    "tokenizer.json not found in {}. Place the HuggingFace tokenizer.json \
-                     alongside the GGUF file.",
+                    "tokenizer.json is missing from {}. The Candle backend (used on mobile \
+                     and as the pure-Rust fallback) cannot read a GGUF without it. \
+                     Reload this model so HiveBear can fetch the tokenizer, or place the \
+                     HuggingFace tokenizer.json next to the .gguf file.",
                     model_dir.display()
                 )));
             };
 
+            let eos_token_id = content
+                .metadata
+                .get("tokenizer.ggml.eos_token_id")
+                .and_then(|v| v.to_u32().ok());
+
             let handle = ModelHandle::new(path.clone(), InferenceEngine::Candle);
 
-            // Pipeline-parallel load path: load only the assigned layer range
+            let is_llama = content.metadata.contains_key("llama.attention.head_count");
+            let is_qwen2 = content.metadata.contains_key("qwen2.attention.head_count");
+            let is_phi3 = content.metadata.contains_key("phi3.attention.head_count");
+
+            if !is_llama && !is_qwen2 && !is_phi3 {
+                let arch = content
+                    .metadata
+                    .get("general.architecture")
+                    .and_then(|v| v.to_string().ok())
+                    .cloned()
+                    .unwrap_or_else(|| "unknown".to_string());
+                return Err(InferenceError::LoadError(format!(
+                    "This model uses the '{arch}' architecture, which is not supported by the \
+                     Candle backend (supported: llama, qwen2, phi3). Install a \
+                     Llama/Qwen2.5/Mistral/TinyLlama/Phi-3 GGUF for on-device inference, or use \
+                     HiveBear Mesh to run this model from your PC."
+                )));
+            }
+
+            // Pipeline-parallel load path: load only the assigned layer range (Llama only)
             if let Some(stage) = pipeline_stage {
                 let llama = SplittableLlama::load_partial(
                     &content,
@@ -160,11 +224,38 @@ impl InferenceBackend for CandleBackend {
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(handle.id, Arc::new(Mutex::new(pipeline_model)));
             } else {
-                // Standard full-model load path
-                let weights =
-                    ModelWeights::from_gguf(content, &mut file, &device).map_err(|e| {
-                        InferenceError::LoadError(format!("Failed to load model weights: {e}"))
+                // Standard full-model load path across supported architectures
+                let weights = if is_llama {
+                    let w = LlamaWeights::from_gguf(content, &mut file, &device).map_err(|e| {
+                        InferenceError::LoadError(format!("Failed to load Llama weights: {e}"))
                     })?;
+                    CandleWeights::Llama(w)
+                } else if is_qwen2 {
+                    // Cap context_length to 4096 so precomputed RoPE tables don't exhaust mobile RAM
+                    if let Some(val) = content.metadata.get_mut("qwen2.context_length") {
+                        if let Ok(ctx) = val.to_u32() {
+                            if ctx > 4096 {
+                                *val = gguf_file::Value::U32(4096);
+                            }
+                        }
+                    }
+                    let w = Qwen2Weights::from_gguf(content, &mut file, &device).map_err(|e| {
+                        InferenceError::LoadError(format!("Failed to load Qwen2 weights: {e}"))
+                    })?;
+                    CandleWeights::Qwen2(Mutex::new(w))
+                } else {
+                    if let Some(val) = content.metadata.get_mut("phi3.context_length") {
+                        if let Ok(ctx) = val.to_u32() {
+                            if ctx > 4096 {
+                                *val = gguf_file::Value::U32(4096);
+                            }
+                        }
+                    }
+                    let w = Phi3Weights::from_gguf(false, content, &mut file, &device).map_err(
+                        |e| InferenceError::LoadError(format!("Failed to load Phi3 weights: {e}")),
+                    )?;
+                    CandleWeights::Phi3(w)
+                };
 
                 tracing::info!(path = %path.display(), "Model loaded via Candle");
 
@@ -172,6 +263,7 @@ impl InferenceBackend for CandleBackend {
                     weights,
                     tokenizer,
                     device,
+                    eos_token_id,
                 });
 
                 loaded_models
@@ -392,22 +484,28 @@ fn activation_to_tensor(act: &ActivationData, device: &Device) -> Result<Tensor>
     let floats: Vec<f32> = match act.dtype {
         ActivationDtype::F32 => act
             .data
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
             .collect(),
         ActivationDtype::F16 => act
             .data
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| {
-                let bits = u16::from_le_bytes([c[0], c[1]]);
+                let bits = u16::from_le_bytes(*c);
                 f16_to_f32(bits)
             })
             .collect(),
         ActivationDtype::BF16 => act
             .data
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| {
-                let bits = u16::from_le_bytes([c[0], c[1]]);
+                let bits = u16::from_le_bytes(*c);
                 f32::from_bits((bits as u32) << 16)
             })
             .collect(),
@@ -453,8 +551,10 @@ fn tensor_to_u32_ids(act: &ActivationData) -> Result<Vec<u32>> {
         ActivationDtype::F32 => {
             let ids: Vec<u32> = act
                 .data
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]) as u32)
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c) as u32)
                 .collect();
             Ok(ids)
         }
@@ -469,11 +569,36 @@ fn build_prompt(req: &GenerateRequest) -> String {
     chat_template::render(format, &req.messages, &req.tools)
 }
 
+/// Extract the logits corresponding to the last generated token.
+///
+/// Candle's `ModelWeights::forward` returns either:
+/// - A 2D tensor `[batch_size, vocab_size]` if it already indexed the last sequence position internally (e.g. quantized_llama).
+/// - A 3D tensor `[batch_size, seq_len, vocab_size]` if it returns logits for the entire sequence.
+/// - A 1D tensor `[vocab_size]` if batch size is collapsed.
+fn extract_last_logits(logits: &Tensor) -> Result<Tensor> {
+    match logits.dims() {
+        [_, seq_len, _vocab] => logits
+            .i((.., seq_len - 1, ..))
+            .map_err(|e| InferenceError::GenerationError(format!("Index failed: {e}"))),
+        [_, _vocab] => Ok(logits.clone()),
+        [_vocab] => logits
+            .unsqueeze(0)
+            .map_err(|e| InferenceError::GenerationError(format!("Unsqueeze failed: {e}"))),
+        dims => Err(InferenceError::GenerationError(format!(
+            "Unexpected logits dimensions {dims:?}"
+        ))),
+    }
+}
+
 /// Sample the next token from logits using temperature sampling.
 fn sample_token(logits: &Tensor, temperature: f32, top_p: f32) -> Result<u32> {
-    let logits = logits
-        .squeeze(0)
-        .map_err(|e| InferenceError::GenerationError(format!("Squeeze failed: {e}")))?;
+    let logits = if logits.dims().len() > 1 {
+        logits
+            .squeeze(0)
+            .map_err(|e| InferenceError::GenerationError(format!("Squeeze failed: {e}")))?
+    } else {
+        logits.clone()
+    };
 
     let logits = if temperature > 0.0 {
         let logits = (&logits / temperature as f64)
@@ -559,6 +684,256 @@ fn rand_f32() -> f32 {
     })
 }
 
+/// Per-turn mutable handle for running forward passes across architectures.
+enum ActiveWeights<'a> {
+    Llama(LlamaWeights),
+    Qwen2(std::sync::MutexGuard<'a, Qwen2Weights>),
+    Phi3(Phi3Weights),
+}
+
+impl<'a> ActiveWeights<'a> {
+    fn from_loaded(weights: &'a CandleWeights) -> Self {
+        match weights {
+            CandleWeights::Llama(w) => Self::Llama(w.clone()),
+            CandleWeights::Qwen2(m) => Self::Qwen2(m.lock().unwrap_or_else(|e| e.into_inner())),
+            CandleWeights::Phi3(w) => Self::Phi3(w.clone()),
+        }
+    }
+
+    fn forward(&mut self, input: &Tensor, index_pos: usize) -> candle_core::Result<Tensor> {
+        match self {
+            Self::Llama(w) => w.forward(input, index_pos),
+            Self::Qwen2(w) => w.forward(input, index_pos),
+            Self::Phi3(w) => w.forward(input, index_pos),
+        }
+    }
+}
+
+/// Reconstruct a HuggingFace `tokenizer.json` directly from GGUF `tokenizer.ggml.*` metadata.
+///
+/// Supports both ByteLevel BPE (`tokenizer.ggml.model = "gpt2"`, used by Llama 3.x, Qwen 2.5,
+/// SmolLM2, DeepSeek) and SentencePiece BPE/Unigram (`tokenizer.ggml.model = "llama"`, used by
+/// TinyLlama, Mistral, Phi-3).
+fn build_tokenizer_from_gguf(
+    content: &gguf_file::Content,
+    save_path: Option<&Path>,
+) -> Option<tokenizers::Tokenizer> {
+    let tokens_val = content.metadata.get("tokenizer.ggml.tokens")?;
+    let gguf_file::Value::Array(tokens_arr) = tokens_val else {
+        return None;
+    };
+    let mut tokens: Vec<String> = Vec::with_capacity(tokens_arr.len());
+    for v in tokens_arr {
+        tokens.push(v.to_string().ok()?.clone());
+    }
+    if tokens.is_empty() {
+        return None;
+    }
+
+    let model_type = content
+        .metadata
+        .get("tokenizer.ggml.model")
+        .and_then(|v| v.to_string().ok())
+        .map(|s| s.as_str())
+        .unwrap_or("gpt2");
+
+    let token_types: Vec<i32> = content
+        .metadata
+        .get("tokenizer.ggml.token_type")
+        .and_then(|v| match v {
+            gguf_file::Value::Array(arr) => Some(
+                arr.iter()
+                    .map(|x| {
+                        x.to_i32()
+                            .or_else(|_| x.to_u32().map(|u| u as i32))
+                            .unwrap_or(1)
+                    })
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .unwrap_or_default();
+
+    let merges: Vec<String> = content
+        .metadata
+        .get("tokenizer.ggml.merges")
+        .and_then(|v| match v {
+            gguf_file::Value::Array(arr) => {
+                let mut m = Vec::with_capacity(arr.len());
+                for item in arr {
+                    if let Ok(s) = item.to_string() {
+                        m.push(s.clone());
+                    }
+                }
+                Some(m)
+            }
+            _ => None,
+        })
+        .unwrap_or_default();
+
+    let scores: Vec<f64> = content
+        .metadata
+        .get("tokenizer.ggml.scores")
+        .and_then(|v| match v {
+            gguf_file::Value::Array(arr) => Some(
+                arr.iter()
+                    .map(|x| x.to_f32().map(|f| f as f64).unwrap_or(0.0))
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .unwrap_or_default();
+
+    let mut added_tokens = Vec::new();
+    for (idx, tok_str) in tokens.iter().enumerate() {
+        let ttype = token_types.get(idx).copied().unwrap_or(1);
+        let is_special = ttype == 3
+            || ttype == 4
+            || (tok_str.starts_with("<|") && tok_str.ends_with("|>"))
+            || matches!(
+                tok_str.as_str(),
+                "<s>" | "</s>" | "<unk>" | "<pad>" | "<end_of_turn>" | "<start_of_turn>" | "<eos>"
+            );
+        if is_special {
+            added_tokens.push(serde_json::json!({
+                "id": idx,
+                "content": tok_str,
+                "single_word": false,
+                "lstrip": false,
+                "rstrip": false,
+                "normalized": false,
+                "special": true
+            }));
+        }
+    }
+
+    let tok_json = if !merges.is_empty() || model_type == "gpt2" {
+        let mut vocab = serde_json::Map::with_capacity(tokens.len());
+        for (idx, tok_str) in tokens.iter().enumerate() {
+            vocab.insert(tok_str.clone(), serde_json::Value::from(idx));
+        }
+
+        if model_type == "llama" {
+            serde_json::json!({
+                "version": "1.0",
+                "truncation": null,
+                "padding": null,
+                "added_tokens": added_tokens,
+                "normalizer": {
+                    "type": "Sequence",
+                    "normalizers": [
+                        { "type": "Prepend", "prepend": "▁" },
+                        { "type": "Replace", "pattern": { "String": " " }, "content": "▁" }
+                    ]
+                },
+                "pre_tokenizer": null,
+                "post_processor": null,
+                "decoder": {
+                    "type": "Sequence",
+                    "decoders": [
+                        { "type": "Replace", "pattern": { "String": "▁" }, "content": " " },
+                        { "type": "ByteFallback" },
+                        { "type": "Fuse" },
+                        { "type": "Strip", "content": " ", "start": 1, "stop": 0 }
+                    ]
+                },
+                "model": {
+                    "type": "BPE",
+                    "dropout": null,
+                    "unk_token": "<unk>",
+                    "continuing_subword_prefix": null,
+                    "end_of_word_suffix": null,
+                    "fuse_unk": false,
+                    "byte_fallback": true,
+                    "vocab": vocab,
+                    "merges": merges
+                }
+            })
+        } else {
+            serde_json::json!({
+                "version": "1.0",
+                "truncation": null,
+                "padding": null,
+                "added_tokens": added_tokens,
+                "normalizer": null,
+                "pre_tokenizer": {
+                    "type": "ByteLevel",
+                    "add_prefix_space": false,
+                    "trim_offsets": true,
+                    "use_regex": true
+                },
+                "post_processor": {
+                    "type": "ByteLevel",
+                    "add_prefix_space": true,
+                    "trim_offsets": false,
+                    "use_regex": true
+                },
+                "decoder": {
+                    "type": "ByteLevel",
+                    "add_prefix_space": true,
+                    "trim_offsets": true,
+                    "use_regex": true
+                },
+                "model": {
+                    "type": "BPE",
+                    "dropout": null,
+                    "unk_token": null,
+                    "continuing_subword_prefix": "",
+                    "end_of_word_suffix": "",
+                    "fuse_unk": false,
+                    "byte_fallback": false,
+                    "vocab": vocab,
+                    "merges": merges
+                }
+            })
+        }
+    } else {
+        // SentencePiece Unigram (e.g. TinyLlama / Mistral / Phi-3 without merges array)
+        let mut uni_vocab = Vec::with_capacity(tokens.len());
+        for (idx, tok_str) in tokens.iter().enumerate() {
+            let sc = scores.get(idx).copied().unwrap_or(0.0);
+            uni_vocab.push(serde_json::json!([tok_str, sc]));
+        }
+        serde_json::json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": added_tokens,
+            "normalizer": {
+                "type": "Sequence",
+                "normalizers": [
+                    { "type": "Prepend", "prepend": "▁" },
+                    { "type": "Replace", "pattern": { "String": " " }, "content": "▁" }
+                ]
+            },
+            "pre_tokenizer": null,
+            "post_processor": null,
+            "decoder": {
+                "type": "Sequence",
+                "decoders": [
+                    { "type": "Replace", "pattern": { "String": "▁" }, "content": " " },
+                    { "type": "ByteFallback" },
+                    { "type": "Fuse" },
+                    { "type": "Strip", "content": " ", "start": 1, "stop": 0 }
+                ]
+            },
+            "model": {
+                "type": "Unigram",
+                "unk_id": 0,
+                "vocab": uni_vocab,
+                "byte_fallback": true
+            }
+        })
+    };
+
+    let bytes = serde_json::to_vec(&tok_json).ok()?;
+    let tokenizer = tokenizers::Tokenizer::from_bytes(&bytes).ok()?;
+    if let Some(path) = save_path {
+        let _ = std::fs::write(path, &bytes);
+    }
+    Some(tokenizer)
+}
+
 /// Blocking generation returning the complete text.
 fn generate_blocking(loaded: &LoadedModel, req: &GenerateRequest) -> Result<String> {
     let prompt = build_prompt(req);
@@ -567,48 +942,70 @@ fn generate_blocking(loaded: &LoadedModel, req: &GenerateRequest) -> Result<Stri
         .encode(prompt.as_str(), true)
         .map_err(|e| InferenceError::GenerationError(format!("Tokenization failed: {e}")))?;
 
-    let prompt_tokens: Vec<u32> = encoding.get_ids().to_vec();
+    let mut prompt_tokens: Vec<u32> = encoding.get_ids().to_vec();
+    if prompt_tokens.len() >= 2 && prompt_tokens[0] == prompt_tokens[1] {
+        prompt_tokens.remove(0);
+    }
+    if prompt_tokens.is_empty() {
+        return Err(InferenceError::GenerationError(
+            "Prompt tokenization produced 0 tokens".into(),
+        ));
+    }
+    const MAX_CANDLE_PROMPT_TOKENS: usize = 3072;
+    if prompt_tokens.len() > MAX_CANDLE_PROMPT_TOKENS {
+        let keep_tail = MAX_CANDLE_PROMPT_TOKENS - 1;
+        let mut clipped = Vec::with_capacity(MAX_CANDLE_PROMPT_TOKENS);
+        clipped.push(prompt_tokens[0]);
+        clipped.extend_from_slice(&prompt_tokens[prompt_tokens.len() - keep_tail..]);
+        prompt_tokens = clipped;
+    }
+
     let input = Tensor::new(prompt_tokens.as_slice(), &loaded.device)
         .map_err(|e| InferenceError::GenerationError(format!("Tensor creation failed: {e}")))?
         .unsqueeze(0)
         .map_err(|e| InferenceError::GenerationError(format!("Unsqueeze failed: {e}")))?;
 
-    // Clone weights for mutable forward pass
-    let mut weights = loaded.weights.clone();
+    let mut weights = ActiveWeights::from_loaded(&loaded.weights);
 
     // Forward pass on prompt
     let logits = weights
         .forward(&input, 0)
         .map_err(|e| InferenceError::GenerationError(format!("Forward pass failed: {e}")))?;
 
-    let last_logits = logits
-        .i((.., logits.dim(1).unwrap_or(1) - 1, ..))
-        .map_err(|e| InferenceError::GenerationError(format!("Index failed: {e}")))?;
+    let last_logits = extract_last_logits(&logits)?;
 
     let mut next_token = sample_token(&last_logits, req.sampling.temperature, req.sampling.top_p)?;
+    let mut generated_tokens: Vec<u32> = Vec::new();
     let mut output = String::new();
     let seq_len = prompt_tokens.len();
 
-    let eos_token = find_eos_token(&loaded.tokenizer, req.model_name.as_deref());
+    let mut eos_tokens = find_eos_tokens(&loaded.tokenizer, req.model_name.as_deref());
+    if let Some(eos_id) = loaded.eos_token_id {
+        eos_tokens.insert(eos_id);
+    }
 
     for i in 0..req.max_tokens {
-        if next_token == eos_token {
+        if eos_tokens.contains(&next_token) {
             break;
         }
 
-        if let Ok(text) = loaded.tokenizer.decode(&[next_token], true) {
-            output.push_str(&text);
-        }
+        generated_tokens.push(next_token);
 
-        // Check stop sequences
-        if req.stop_sequences.iter().any(|stop| output.ends_with(stop)) {
-            for stop in &req.stop_sequences {
-                if output.ends_with(stop) {
-                    output.truncate(output.len() - stop.len());
+        // Check stop sequences on the tail slice only (avoids O(N^2) full-sequence decode)
+        if !req.stop_sequences.is_empty() {
+            let tail_start = generated_tokens.len().saturating_sub(16);
+            if let Ok(tail_text) = loaded
+                .tokenizer
+                .decode(&generated_tokens[tail_start..], true)
+            {
+                if req
+                    .stop_sequences
+                    .iter()
+                    .any(|stop| tail_text.ends_with(stop))
+                {
                     break;
                 }
             }
-            break;
         }
 
         // Next forward pass (single token)
@@ -621,11 +1018,19 @@ fn generate_blocking(loaded: &LoadedModel, req: &GenerateRequest) -> Result<Stri
             .forward(&input, seq_len + i as usize)
             .map_err(|e| InferenceError::GenerationError(format!("Forward failed: {e}")))?;
 
-        let last_logits = logits
-            .i((.., logits.dim(1).unwrap_or(1) - 1, ..))
-            .map_err(|e| InferenceError::GenerationError(format!("Index failed: {e}")))?;
+        let last_logits = extract_last_logits(&logits)?;
 
         next_token = sample_token(&last_logits, req.sampling.temperature, req.sampling.top_p)?;
+    }
+
+    if let Ok(text) = loaded.tokenizer.decode(&generated_tokens, true) {
+        output = text;
+        for stop in &req.stop_sequences {
+            if output.ends_with(stop) {
+                output.truncate(output.len() - stop.len());
+                break;
+            }
+        }
     }
 
     Ok(output)
@@ -643,57 +1048,82 @@ fn stream_blocking(
         .encode(prompt.as_str(), true)
         .map_err(|e| InferenceError::GenerationError(format!("Tokenization failed: {e}")))?;
 
-    let prompt_tokens: Vec<u32> = encoding.get_ids().to_vec();
+    let mut prompt_tokens: Vec<u32> = encoding.get_ids().to_vec();
+    if prompt_tokens.len() >= 2 && prompt_tokens[0] == prompt_tokens[1] {
+        prompt_tokens.remove(0);
+    }
+    if prompt_tokens.is_empty() {
+        return Err(InferenceError::GenerationError(
+            "Prompt tokenization produced 0 tokens".into(),
+        ));
+    }
+    const MAX_CANDLE_PROMPT_TOKENS: usize = 3072;
+    if prompt_tokens.len() > MAX_CANDLE_PROMPT_TOKENS {
+        let keep_tail = MAX_CANDLE_PROMPT_TOKENS - 1;
+        let mut clipped = Vec::with_capacity(MAX_CANDLE_PROMPT_TOKENS);
+        clipped.push(prompt_tokens[0]);
+        clipped.extend_from_slice(&prompt_tokens[prompt_tokens.len() - keep_tail..]);
+        prompt_tokens = clipped;
+    }
+
     let input = Tensor::new(prompt_tokens.as_slice(), &loaded.device)
         .map_err(|e| InferenceError::GenerationError(format!("Tensor creation failed: {e}")))?
         .unsqueeze(0)
         .map_err(|e| InferenceError::GenerationError(format!("Unsqueeze failed: {e}")))?;
 
-    let mut weights = loaded.weights.clone();
+    let mut weights = ActiveWeights::from_loaded(&loaded.weights);
 
     let logits = weights
         .forward(&input, 0)
         .map_err(|e| InferenceError::GenerationError(format!("Forward pass failed: {e}")))?;
 
-    let last_logits = logits
-        .i((.., logits.dim(1).unwrap_or(1) - 1, ..))
-        .map_err(|e| InferenceError::GenerationError(format!("Index failed: {e}")))?;
+    let last_logits = extract_last_logits(&logits)?;
 
     let mut next_token = sample_token(&last_logits, req.sampling.temperature, req.sampling.top_p)?;
     let seq_len = prompt_tokens.len();
-    let mut accumulated = String::new();
+    let mut generated_tokens: Vec<u32> = Vec::new();
+    let mut prev_len: usize = 0;
 
-    let eos_token = find_eos_token(&loaded.tokenizer, req.model_name.as_deref());
+    let mut eos_tokens = find_eos_tokens(&loaded.tokenizer, req.model_name.as_deref());
+    if let Some(eos_id) = loaded.eos_token_id {
+        eos_tokens.insert(eos_id);
+    }
 
     for i in 0..req.max_tokens {
-        if next_token == eos_token {
+        if eos_tokens.contains(&next_token) {
             break;
         }
 
-        let piece = loaded
+        generated_tokens.push(next_token);
+        let decoded = loaded
             .tokenizer
-            .decode(&[next_token], true)
+            .decode(&generated_tokens, true)
             .unwrap_or_default();
-
-        accumulated.push_str(&piece);
 
         if req
             .stop_sequences
             .iter()
-            .any(|stop| accumulated.ends_with(stop))
+            .any(|stop| decoded.ends_with(stop))
         {
             break;
         }
 
-        let tok = Token {
-            text: piece,
-            id: next_token,
-            logprob: None,
-            is_special: false,
-        };
-
-        if tx.blocking_send(Ok(tok)).is_err() {
-            break;
+        // Only emit complete UTF-8 characters (wait if trailing byte is incomplete '\u{FFFD}')
+        if decoded.len() > prev_len && !decoded.ends_with('\u{FFFD}') {
+            if let Some(piece) = decoded.get(prev_len..) {
+                if !piece.is_empty() {
+                    prev_len = decoded.len();
+                    let tok = Token {
+                        text: piece.to_string(),
+                        id: next_token,
+                        logprob: None,
+                        is_special: false,
+                    };
+                    if tx.blocking_send(Ok(tok)).is_err() {
+                        break;
+                    }
+                }
+            }
         }
 
         let input = Tensor::new(&[next_token], &loaded.device)
@@ -705,9 +1135,7 @@ fn stream_blocking(
             .forward(&input, seq_len + i as usize)
             .map_err(|e| InferenceError::GenerationError(format!("Forward failed: {e}")))?;
 
-        let last_logits = logits
-            .i((.., logits.dim(1).unwrap_or(1) - 1, ..))
-            .map_err(|e| InferenceError::GenerationError(format!("Index failed: {e}")))?;
+        let last_logits = extract_last_logits(&logits)?;
 
         next_token = sample_token(&last_logits, req.sampling.temperature, req.sampling.top_p)?;
     }
@@ -715,11 +1143,14 @@ fn stream_blocking(
     Ok(())
 }
 
-/// Find the EOS token ID by checking model-family-specific tokens and common fallbacks.
-fn find_eos_token(tokenizer: &tokenizers::Tokenizer, model_name: Option<&str>) -> u32 {
+/// Find all valid EOS token IDs for the given model/tokenizer.
+fn find_eos_tokens(
+    tokenizer: &tokenizers::Tokenizer,
+    model_name: Option<&str>,
+) -> std::collections::HashSet<u32> {
+    let mut tokens = std::collections::HashSet::new();
     let format = chat_template::detect_template(model_name.unwrap_or(""));
 
-    // Check the model-family-specific EOS token first
     let primary = match format {
         chat_template::TemplateFormat::Llama3 => "<|eot_id|>",
         chat_template::TemplateFormat::ChatML => "<|im_end|>",
@@ -729,21 +1160,50 @@ fn find_eos_token(tokenizer: &tokenizers::Tokenizer, model_name: Option<&str>) -
         chat_template::TemplateFormat::Generic => "</s>",
     };
 
-    tokenizer
-        .token_to_id(primary)
-        // Fallback chain for models whose tokenizer uses a different EOS spelling
-        .or_else(|| tokenizer.token_to_id("</s>"))
-        .or_else(|| tokenizer.token_to_id("<|endoftext|>"))
-        .or_else(|| tokenizer.token_to_id("<|eot_id|>"))
-        .or_else(|| tokenizer.token_to_id("<|im_end|>"))
-        .or_else(|| tokenizer.token_to_id("<|end|>"))
-        .or_else(|| tokenizer.token_to_id("<end_of_turn>"))
-        .unwrap_or(u32::MAX)
+    if let Some(id) = tokenizer.token_to_id(primary) {
+        tokens.insert(id);
+    }
+
+    for candidate in &[
+        "</s>",
+        "<|endoftext|>",
+        "<|eot_id|>",
+        "<|end_of_text|>",
+        "<|im_end|>",
+        "<|end|>",
+        "<end_of_turn>",
+        "<eos>",
+    ] {
+        if let Some(id) = tokenizer.token_to_id(candidate) {
+            tokens.insert(id);
+        }
+    }
+
+    tokens
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_extract_last_logits_2d_and_3d() {
+        use candle_core::DType;
+        let dev = Device::Cpu;
+        // 2D logits from Candle forward: [1, 128]
+        let logits_2d = Tensor::zeros((1, 128), DType::F32, &dev).unwrap();
+        let extracted_2d = extract_last_logits(&logits_2d).unwrap();
+        assert_eq!(extracted_2d.dims(), &[1, 128]);
+
+        // 3D logits: [1, 10, 128]
+        let logits_3d = Tensor::zeros((1, 10, 128), DType::F32, &dev).unwrap();
+        let extracted_3d = extract_last_logits(&logits_3d).unwrap();
+        assert_eq!(extracted_3d.dims(), &[1, 128]);
+
+        // Sampling from 2D tensor should work and not crash
+        let sampled = sample_token(&extracted_2d, 0.0, 1.0).unwrap();
+        assert_eq!(sampled, 0);
+    }
 
     #[test]
     fn test_candle_backend_metadata() {
@@ -805,5 +1265,109 @@ mod tests {
             let val = rand_f32();
             assert!((0.0..1.0).contains(&val), "rand_f32 out of range: {val}");
         }
+    }
+
+    fn gguf_file_in(dir: &Path) -> std::path::PathBuf {
+        std::fs::read_dir(dir)
+            .unwrap_or_else(|e| panic!("cannot read {}: {e}", dir.display()))
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .find(|p| p.extension().and_then(|e| e.to_str()) == Some("gguf"))
+            .unwrap_or_else(|| panic!("no .gguf file in {}", dir.display()))
+    }
+
+    /// Reproduces the Android failure path: a GGUF installed without its
+    /// HuggingFace `tokenizer.json` must fail to load with an actionable message
+    /// (instead of loading "successfully" and answering with nothing later).
+    ///
+    /// Runs only when `HIVEBEAR_TEST_GGUF_NO_TOKENIZER` points at a directory that
+    /// holds a real `.gguf` and no `tokenizer.json`.
+    #[tokio::test]
+    async fn test_gguf_without_tokenizer_fails_with_actionable_error() {
+        let Ok(dir) = std::env::var("HIVEBEAR_TEST_GGUF_NO_TOKENIZER") else {
+            return;
+        };
+        let dir = Path::new(&dir);
+        assert!(
+            !dir.join("tokenizer.json").exists(),
+            "HIVEBEAR_TEST_GGUF_NO_TOKENIZER must point at a dir without tokenizer.json"
+        );
+        let gguf = gguf_file_in(dir);
+
+        let backend = CandleBackend::new();
+        let err = backend
+            .load_model(&gguf, &LoadConfig::default())
+            .await
+            .expect_err("Candle must refuse a GGUF without tokenizer.json");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("tokenizer.json"),
+            "error must name the missing file, got: {msg}"
+        );
+    }
+
+    /// Loudly reports the architecture limitation that breaks on-device inference:
+    /// candle 0.8's `quantized_llama` only reads `llama.*` metadata, so a qwen2 /
+    /// qwen3 / gemma / phi3 GGUF cannot be served by the Candle backend at all.
+    ///
+    /// Runs only when `HIVEBEAR_TEST_GGUF` points at a directory holding a
+    /// non-llama-architecture `.gguf` plus a `tokenizer.json` (the tokenizer must be
+    /// present so the architecture check is what fails).
+    #[tokio::test]
+    async fn test_unsupported_architecture_is_reported_clearly() {
+        let Ok(dir) = std::env::var("HIVEBEAR_TEST_GGUF") else {
+            return;
+        };
+        let dir = Path::new(&dir);
+        assert!(
+            dir.join("tokenizer.json").exists(),
+            "HIVEBEAR_TEST_GGUF must point at a dir containing tokenizer.json"
+        );
+        let gguf = gguf_file_in(dir);
+
+        let backend = CandleBackend::new();
+        let err = backend
+            .load_model(&gguf, &LoadConfig::default())
+            .await
+            .expect_err("Candle cannot load a non-llama-architecture GGUF");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("architecture") && msg.contains("Candle"),
+            "error must explain the architecture limitation, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn test_build_tokenizer_from_gguf_gpt2_and_llama() {
+        let mut metadata = std::collections::HashMap::new();
+        metadata.insert(
+            "tokenizer.ggml.model".to_string(),
+            gguf_file::Value::String("gpt2".to_string()),
+        );
+        metadata.insert(
+            "tokenizer.ggml.tokens".to_string(),
+            gguf_file::Value::Array(vec![
+                gguf_file::Value::String("<|endoftext|>".to_string()),
+                gguf_file::Value::String("H".to_string()),
+                gguf_file::Value::String("i".to_string()),
+                gguf_file::Value::String("Hi".to_string()),
+            ]),
+        );
+        metadata.insert(
+            "tokenizer.ggml.merges".to_string(),
+            gguf_file::Value::Array(vec![gguf_file::Value::String("H i".to_string())]),
+        );
+        let content = gguf_file::Content {
+            magic: gguf_file::VersionedMagic::GgufV3,
+            metadata,
+            tensor_infos: std::collections::HashMap::new(),
+            tensor_data_offset: 0,
+        };
+        let tok = build_tokenizer_from_gguf(&content, None)
+            .expect("should reconstruct gpt2 BPE tokenizer from GGUF metadata");
+        let enc = tok.encode("Hi", false).expect("encode Hi");
+        assert_eq!(enc.get_ids(), &[3]);
+        let dec = tok.decode(&[3], true).expect("decode Hi");
+        assert_eq!(dec, "Hi");
     }
 }
