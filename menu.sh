@@ -1,600 +1,434 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# TermuxHiveBear Interactive Bilingual Menu (English & Español)
+# TermuxHiveBear - Menú interactivo / Interactive menu (ES/EN)
 # ==============================================================================
-
-set -e
 
 export LD_LIBRARY_PATH="$PREFIX/lib:${LD_LIBRARY_PATH:-}"
 
-MODEL_PATH="$HOME/.cache/hivebear/models/qwen2.5-0.5b-instruct-q4_k_m.gguf"
+MODELS_DIR="$HOME/.cache/hivebear/models"
+STATE_DIR="$HOME/.config/hivebear"
+STATE_FILE="$STATE_DIR/menu.conf"
+DEFAULT_MODEL_FILE="qwen2.5-0.5b-instruct-q4_k_m.gguf"
+DEFAULT_MODEL_URL="https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/$DEFAULT_MODEL_FILE"
+COORDINATOR_URL="https://34-63-209-220.sslip.io"
+MESH_PORT=7878
 
-# Language state (default: Spanish / Español)
 LANG_MODE="ES"
+PC_ADDR=""
 
-show_banner() {
-    clear
-    local c_termux='\033[1;36m'  # Cyan para Termux
-    local c_hive='\033[1;33m'    # Amarillo/Miel para HiveBear
-    local c_line='\033[1;34m'    # Azul para separadores
-    local c_text='\033[1;37m'    # Blanco brillante para el texto
-    local c_reset='\033[0m'
-    
-    local line="${c_line}==========================================================${c_reset}"
-    
-    echo -e "$line"
-    echo -en "${c_termux} 🐻 Termux"
-    sleep 0.2
-    echo -en "${c_hive}HiveBear "
-    sleep 0.2
-    echo -en "${c_text}- "
-    
-    local text
-    if [ "$LANG_MODE" = "ES" ]; then
-        text="Menú Interactivo by kuromi04 🐻 "
-    else
-        text="Interactive Menu by kuromi04 🐻 "
-    fi
-    
-    # Animación letra por letra
-    for (( i=0; i<${#text}; i++ )); do
-        echo -en "${text:$i:1}"
-        sleep 0.02
-    done
-    
-    echo -e "${c_reset}"
-    echo -e "$line"
-    
+# ---- Colores ---------------------------------------------------------------
+C_CYAN=$'\033[1;36m'; C_YEL=$'\033[1;33m'; C_BLUE=$'\033[1;34m'
+C_GRN=$'\033[1;32m'; C_RED=$'\033[1;31m'; C_DIM=$'\033[2m'
+C_WHT=$'\033[1;37m'; C_RST=$'\033[0m'
 
-    
-    echo ""
-    local tips_es=(
-        "💡 Tip: Los modelos Q4_K_M tienen el mejor balance de velocidad y memoria."
-        "💡 Tip: Usa la Opción 2 para conectar TermuxHiveBear con Walkie o JCode."
-        "💡 Tip: Revisa la Opción 4 si no estás seguro de cuánta RAM libre tienes."
-        "💡 Tip: ¿Descargaste un modelo malo? Bórralo con la Opción 10 para liberar espacio."
-    )
-    local tips_en=(
-        "💡 Tip: Q4_K_M models offer the best balance between speed and memory."
-        "💡 Tip: Use Option 2 to connect TermuxHiveBear to Walkie or JCode APIs."
-        "💡 Tip: Check Option 4 if you are unsure how much free RAM you have."
-        "💡 Tip: Downloaded a bad model? Delete it using Option 10 to free space."
-    )
-    
-    if [ "$LANG_MODE" = "ES" ]; then
-        echo -e "\033[1;33m${tips_es[$RANDOM % ${#tips_es[@]}]}\033[0m"
-    else
-        echo -e "\033[1;33m${tips_en[$RANDOM % ${#tips_en[@]}]}\033[0m"
-    fi
-    echo ""
+# ---- Utilidades ------------------------------------------------------------
+# t "texto ES" "text EN"
+t() { if [ "$LANG_MODE" = "ES" ]; then printf '%s' "$1"; else printf '%s' "$2"; fi; }
+say() { echo -e "$(t "$1" "$2")"; }
+ok()   { echo -e "${C_GRN}✅ $(t "$1" "$2")${C_RST}"; }
+err()  { echo -e "${C_RED}❌ $(t "$1" "$2")${C_RST}"; }
+info() { echo -e "${C_YEL}ℹ️  $(t "$1" "$2")${C_RST}"; }
+pause() { echo ""; read -r -p "$(t ' Pulsa Enter para continuar...' ' Press Enter to continue...')" _; }
+ask() { read -r -p " $(t "$1" "$2")" "$3"; }
+
+hr() { echo -e "${C_BLUE}══════════════════════════════════════════════════════════${C_RST}"; }
+
+load_state() {
+    [ -f "$STATE_FILE" ] || return 0
+    local k v
+    while IFS='=' read -r k v; do
+        case "$k" in
+            LANG_MODE) [ "$v" = "EN" ] && LANG_MODE="EN" ;;
+            PC_ADDR) PC_ADDR="$v" ;;
+        esac
+    done < "$STATE_FILE"
 }
 
-show_menu() {
-    show_banner
-    if [ "$LANG_MODE" = "ES" ]; then
-        echo " 1) 💬 Iniciar Chat Interactivo (Seleccionar Modelo)"
-        echo " 2) 🌐 Iniciar Servidor de API (OpenAI / Ollama Local)"
-        echo " 3) 🛑 Detener Servidor API en Segundo Plano"
-        echo " 4) 📊 Ver Recomendaciones de Hardware (CPU / RAM)"
-        echo " 5) 📦 Descargar / Verificar Modelo Qwen 2.5 0.5B"
-        echo " 6) 💾 Ver Almacenamiento Utilizado"
-        echo " 7) ❓ Ver Ayuda Completa de HiveBear"
-        echo " 8) 🌐 Cambiar Idioma / Switch to English"
-        echo " 9) 🔍 Buscar y Descargar Modelos (HuggingFace)"
-        echo " 10) 🗑️ Gestionar Modelos Locales (Ver/Borrar)"
-        echo " 11) 🔄 Actualizar TermuxHiveBear (Git Pull)"
-        echo " 12) 🕸️ Red Mesh P2P (Compartir/Delegar CPU)"
-        echo " 0) ❌ Salir"
-        echo "=========================================================="
-        read -p " Selecciona una opción: " choice
-    else
-        echo " 1) 💬 Start Interactive Chat (Select Model)"
-        echo " 2) 🌐 Start API Server (OpenAI / Ollama Local)"
-        echo " 3) 🛑 Stop API Server Running in Background"
-        echo " 4) 📊 View Hardware Recommendations (CPU / RAM)"
-        echo " 5) 📦 Download / Verify Qwen 2.5 0.5B Model"
-        echo " 6) 💾 View Used Disk Storage"
-        echo " 7) ❓ View Full HiveBear Help"
-        echo " 8) 🌐 Switch Language / Cambiar a Español"
-        echo " 9) 🔍 Search and Download Models (HuggingFace)"
-        echo " 10) 🗑️ Manage Local Models (View/Delete)"
-        echo " 11) 🔄 Update TermuxHiveBear (Git Pull)"
-        echo " 12) 🕸️ P2P Mesh Network (Share/Offload CPU)"
-        echo " 0) ❌ Exit"
-        echo "=========================================================="
-        read -p " Select an option: " choice
+save_state() {
+    mkdir -p "$STATE_DIR"
+    printf 'LANG_MODE=%s\nPC_ADDR=%s\n' "$LANG_MODE" "$PC_ADDR" > "$STATE_FILE"
+}
+
+need_hivebear() {
+    command -v hivebear >/dev/null 2>&1 && return 0
+    err "No se encontró 'hivebear'. Ejecuta install.sh primero." "'hivebear' not found. Run install.sh first."
+    return 1
+}
+
+list_models() { # llena LOCAL_MODELS
+    LOCAL_MODELS=()
+    [ -d "$MODELS_DIR" ] || return 1
+    local f
+    for f in "$MODELS_DIR"/*; do
+        [ -f "$f" ] && LOCAL_MODELS+=("$(basename "$f")")
+    done
+    [ "${#LOCAL_MODELS[@]}" -gt 0 ]
+}
+
+print_models() {
+    local i size
+    for i in "${!LOCAL_MODELS[@]}"; do
+        size=$(du -h "$MODELS_DIR/${LOCAL_MODELS[$i]}" | cut -f1)
+        printf "  ${C_CYAN}%2d)${C_RST} %s ${C_DIM}(%s)${C_RST}\n" "$((i+1))" "${LOCAL_MODELS[$i]}" "$size"
+    done
+}
+
+# pick_model -> deja la ruta en SELECTED_PATH; retorna 1 si se cancela
+pick_model() {
+    SELECTED_PATH=""
+    if ! list_models; then
+        info "No hay modelos. Descargando Qwen 2.5 0.5B..." "No models found. Downloading Qwen 2.5 0.5B..."
+        download_default || return 1
+        list_models || return 1
     fi
     echo ""
+    say "📦 Modelos disponibles:" "📦 Available models:"
+    print_models
+    echo -e "  ${C_CYAN} 0)${C_RST} $(t 'Volver' 'Back')"
+    local idx
+    ask "Selecciona un modelo: " "Select a model: " idx
+    if [[ "$idx" =~ ^[0-9]+$ ]] && [ "$idx" -ge 1 ] && [ "$idx" -le "${#LOCAL_MODELS[@]}" ]; then
+        SELECTED_PATH="$MODELS_DIR/${LOCAL_MODELS[$((idx-1))]}"
+        return 0
+    fi
+    return 1
+}
 
-    case $choice in
-        1)
-            if [ "$LANG_MODE" = "ES" ]; then
-                echo "🚀 Iniciando Chat Interactivo / Seleccionar Modelo..."
-            else
-                echo "🚀 Starting Interactive Chat / Select Model..."
-            fi
-            
-            if [ ! -d "$HOME/.cache/hivebear/models" ] || [ -z "$(ls -A "$HOME/.cache/hivebear/models" 2>/dev/null)" ]; then
-                if [ "$LANG_MODE" = "ES" ]; then
-                    echo "⚠️ No se encontraron modelos. Descargando Qwen 2.5 0.5B por defecto..."
-                else
-                    echo "⚠️ No models found. Downloading default Qwen 2.5 0.5B..."
-                fi
-                mkdir -p ~/.cache/hivebear/models
-                curl -L -o "$MODEL_PATH" https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf
-                hivebear run "$MODEL_PATH"
-            else
-                mapfile -t LOCAL_MODELS < <(ls -1 "$HOME/.cache/hivebear/models/")
-                echo ""
-                if [ "$LANG_MODE" = "ES" ]; then
-                    echo "📦 Modelos disponibles:"
-                else
-                    echo "📦 Available models:"
-                fi
-                for i in "${!LOCAL_MODELS[@]}"; do
-                    size=$(du -h "$HOME/.cache/hivebear/models/${LOCAL_MODELS[$i]}" | cut -f1)
-                    echo "  $((i+1))) ${LOCAL_MODELS[$i]} ($size)"
-                done
-                
-                echo ""
-                if [ "$LANG_MODE" = "ES" ]; then
-                    echo "  0) Volver al menú principal"
-                    read -p " Selecciona un modelo [0-${#LOCAL_MODELS[@]}]: " RUN_INDEX
-                else
-                    echo "  0) Back to main menu"
-                    read -p " Select a model [0-${#LOCAL_MODELS[@]}]: " RUN_INDEX
-                fi
-                
-                if [ "$RUN_INDEX" = "0" ]; then
-                    show_menu
-                    return
-                elif [[ "$RUN_INDEX" =~ ^[0-9]+$ ]] && [ "$RUN_INDEX" -ge 1 ] && [ "$RUN_INDEX" -le "${#LOCAL_MODELS[@]}" ]; then
-                    SELECTED_MODEL="${LOCAL_MODELS[$((RUN_INDEX-1))]}"
-                    RUST_LOG=error hivebear run "$HOME/.cache/hivebear/models/$SELECTED_MODEL"
-                else
-                    if [ "$LANG_MODE" = "ES" ]; then
-                        echo "❌ Selección inválida."
-                    else
-                        echo "❌ Invalid selection."
-                    fi
-                fi
-            fi
-            ;;
-        2)
-            if [ "$LANG_MODE" = "ES" ]; then
-                echo "🌐 Iniciando Servidor API en http://localhost:11434..."
-            else
-                echo "🌐 Starting API Server on http://localhost:11434..."
-            fi
-            RUST_LOG=error hivebear serve
-            ;;
-        3)
-            if [ "$LANG_MODE" = "ES" ]; then
-                echo "🛑 Buscando y deteniendo servidor API de HiveBear..."
-            else
-                echo "🛑 Searching and stopping HiveBear API server..."
-            fi
-            PIDS=$(pgrep -f "hivebear serve" || true)
-            if [ -n "$PIDS" ]; then
-                kill $PIDS 2>/dev/null || kill -9 $PIDS 2>/dev/null
-                if [ "$LANG_MODE" = "ES" ]; then
-                    echo "✅ Servidor API detenido correctamente."
-                else
-                    echo "✅ API Server stopped successfully."
-                fi
-            else
-                if [ "$LANG_MODE" = "ES" ]; then
-                    echo "ℹ️ No hay ningún servidor API de HiveBear ejecutándose actualmente."
-                else
-                    echo "ℹ️ No HiveBear API server is currently running."
-                fi
-            fi
-            read -p "Presiona Enter para continuar / Press Enter to continue..."
-            show_menu
-            ;;
-        4)
-            if [ "$LANG_MODE" = "ES" ]; then
-                echo "📊 Analizando Hardware..."
-            else
-                echo "📊 Analyzing Hardware..."
-            fi
-            
-            TOTAL_RAM=$(free -m | awk '/Mem:/ {print $2}')
-            FREE_RAM=$(free -m | awk '/Mem:/ {print $7}')
-            if [ -z "$FREE_RAM" ]; then
-                FREE_RAM=$(free -m | awk '/Mem:/ {print $4}')
-            fi
-            
-            if [ -z "$TOTAL_RAM" ] || [ "$TOTAL_RAM" = "" ]; then
-                TOTAL_RAM=$(grep MemTotal /proc/meminfo | awk '{print $2}')
-                TOTAL_RAM=$((TOTAL_RAM / 1024))
-                FREE_RAM=$(grep MemAvailable /proc/meminfo | awk '{print $2}')
-                if [ -z "$FREE_RAM" ]; then
-                    FREE_RAM=$(grep MemFree /proc/meminfo | awk '{print $2}')
-                fi
-                FREE_RAM=$((FREE_RAM / 1024))
-            fi
-            
-            echo "------------------------------------------------"
-            if [ "$LANG_MODE" = "ES" ]; then
-                echo "RAM Total: ${TOTAL_RAM}MB | RAM Disponible: ${FREE_RAM}MB"
-                echo "Recomendaciones basadas en memoria disponible:"
-                echo "------------------------------------------------"
-                echo "🧠 Modelos Pequeños (< 2GB RAM):"
-                echo "  - Qwen 2.5 0.5B (q4_k_m) - ~398MB"
-                echo "  - TinyLlama 1.1B (q4_k_m) - ~637MB"
-                echo "  - Gemma 2B (q4_k_m) - ~1.5GB"
-                
-                if [ "$FREE_RAM" -gt 3000 ]; then
-                    echo "🔥 Modelos Medianos (Recomendados para ti):"
-                    echo "  - Llama 3 8B (q4_k_m) - ~4.7GB"
-                    echo "  - Mistral 7B (q4_k_m) - ~4.1GB"
-                    echo "  - Qwen 2.5 7B (q4_k_m) - ~4.2GB"
-                else
-                    echo "⚠️ No tienes suficiente RAM para modelos de 7B-8B (Se requieren ~4GB libres)."
-                fi
-                
-                if [ "$FREE_RAM" -gt 8000 ]; then
-                    echo "🚀 Modelos Grandes (Hardware potente):"
-                    echo "  - Mixtral 8x7B (q4_k_m) - ~26GB"
-                    echo "  - Qwen 2.5 14B (q4_k_m) - ~8.5GB"
-                fi
-                echo "------------------------------------------------"
-                echo "💡 Busca estos modelos en la Opción 9 (HuggingFace)"
-            else
-                echo "Total RAM: ${TOTAL_RAM}MB | Available RAM: ${FREE_RAM}MB"
-                echo "Recommendations based on available memory:"
-                echo "------------------------------------------------"
-                echo "🧠 Small Models (< 2GB RAM):"
-                echo "  - Qwen 2.5 0.5B (q4_k_m) - ~398MB"
-                echo "  - TinyLlama 1.1B (q4_k_m) - ~637MB"
-                echo "  - Gemma 2B (q4_k_m) - ~1.5GB"
-                
-                if [ "$FREE_RAM" -gt 3000 ]; then
-                    echo "🔥 Medium Models (Recommended for you):"
-                    echo "  - Llama 3 8B (q4_k_m) - ~4.7GB"
-                    echo "  - Mistral 7B (q4_k_m) - ~4.1GB"
-                    echo "  - Qwen 2.5 7B (q4_k_m) - ~4.2GB"
-                else
-                    echo "⚠️ Not enough RAM for 7B-8B models (~4GB free required)."
-                fi
-                
-                if [ "$FREE_RAM" -gt 8000 ]; then
-                    echo "🚀 Large Models (Powerful hardware):"
-                    echo "  - Mixtral 8x7B (q4_k_m) - ~26GB"
-                    echo "  - Qwen 2.5 14B (q4_k_m) - ~8.5GB"
-                fi
-                echo "------------------------------------------------"
-                echo "💡 Search these models in Option 9 (HuggingFace)"
-            fi
-            
-            read -p "Presiona Enter para continuar / Press Enter to continue..."
-            show_menu
-            ;;
-        5)
-            mkdir -p ~/.cache/hivebear/models
-            curl -L -o "$MODEL_PATH" https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf
-            if [ "$LANG_MODE" = "ES" ]; then
-                echo "✅ Modelo verificado/descargado correctamente."
-            else
-                echo "✅ Model verified/downloaded successfully."
-            fi
-            read -p "Presiona Enter para continuar / Press Enter to continue..."
-            show_menu
-            ;;
-        6)
-            echo "=========================================================="
-            echo -e "  \e[1;36mHiveBear Storage (Termux Cache)\e[0m"
-            echo "=========================================================="
-            if [ -d "$HOME/.cache/hivebear/models" ]; then
-                echo "Total model storage: $(du -sh $HOME/.cache/hivebear/models | cut -f1)"
-                echo ""
-                ls -lh $HOME/.cache/hivebear/models | awk '{print $9, $5}' | grep gguf
-            else
-                echo "Total model storage: 0 B"
-            fi
-            echo "=========================================================="
-            read -p "Presiona Enter para continuar / Press Enter to continue..."
-            show_menu
-            ;;
-        7)
-            hivebear --help
-            read -p "Presiona Enter para continuar / Press Enter to continue..."
-            show_menu
-            ;;
-        8)
-            if [ "$LANG_MODE" = "ES" ]; then
-                LANG_MODE="EN"
-            else
-                LANG_MODE="ES"
-            fi
-            show_menu
-            ;;
-        9)
-            if [ "$LANG_MODE" = "ES" ]; then
-                echo "🔍 Buscador Interactivo de HuggingFace"
-                echo " (Deja vacío y presiona Enter para volver / Leave blank to return)"
-                read -p " Introduce el término de búsqueda (ej. DeepSeek, Mistral): " SEARCH_TERM
-            else
-                echo "🔍 Interactive HuggingFace Search"
-                echo " (Deja vacío y presiona Enter para volver / Leave blank to return)"
-                read -p " Enter search term (e.g. DeepSeek, Mistral): " SEARCH_TERM
-            fi
-            
-            if [ -n "$SEARCH_TERM" ]; then
-                if ! command -v jq &> /dev/null; then
-                    echo "⚠️ 'jq' is not installed. Installing it via pkg..."
-                    pkg install -y jq
-                fi
-                echo "⏳ Buscando repositorios... / Searching repositories..."
-                MODEL_IDS=$(curl -s "https://huggingface.co/api/models?search=${SEARCH_TERM}+gguf&sort=downloads&direction=-1&limit=8" | jq -r '.[].modelId')
+download_default() {
+    mkdir -p "$MODELS_DIR"
+    curl -L -C - -o "$MODELS_DIR/$DEFAULT_MODEL_FILE" "$DEFAULT_MODEL_URL"
+}
 
-                if [ -z "$MODEL_IDS" ] || [ "$MODEL_IDS" = "null" ]; then
-                    echo "❌ No se encontraron modelos / No models found."
-                else
-                    mapfile -t MODELS_ARRAY <<< "$MODEL_IDS"
-                    echo ""
-                    echo "📚 Repositorios encontrados / Found repositories:"
-                    for i in "${!MODELS_ARRAY[@]}"; do
-                        echo "  $((i+1))) ${MODELS_ARRAY[$i]}"
-                    done
-                    echo "  0) Volver / Cancel"
-                    
-                    read -p " Selecciona un repositorio / Select a repo [0-${#MODELS_ARRAY[@]}]: " REPO_INDEX
-                    if [ "$REPO_INDEX" = "0" ]; then show_menu; return; fi
-                    if [[ "$REPO_INDEX" =~ ^[0-9]+$ ]] && [ "$REPO_INDEX" -ge 1 ] && [ "$REPO_INDEX" -le "${#MODELS_ARRAY[@]}" ]; then
-                        SELECTED_REPO="${MODELS_ARRAY[$((REPO_INDEX-1))]}"
-                        echo "⏳ Buscando archivos GGUF en / Searching GGUF files in $SELECTED_REPO..."
-                        
-                        FILES_JSON=$(curl -s "https://huggingface.co/api/models/${SELECTED_REPO}/tree/main")
-                        FILES_WITH_SIZE=$(echo "$FILES_JSON" | jq -r '.[] | select(.type=="file" and (.path|endswith(".gguf"))) | "\(.path)|\(.size)"')
-                        
-                        if [ -z "$FILES_WITH_SIZE" ]; then
-                            echo "❌ No se encontraron archivos .gguf en este repositorio / No .gguf files found."
-                        else
-                            mapfile -t FILES_ARRAY <<< "$FILES_WITH_SIZE"
-                            echo ""
-                            echo "📦 Archivos disponibles / Available files:"
-                            
-                            declare -a PURE_FILES_ARRAY
-                            for i in "${!FILES_ARRAY[@]}"; do
-                                file_name="${FILES_ARRAY[$i]%%|*}"
-                                file_size_bytes="${FILES_ARRAY[$i]##*|}"
-                                PURE_FILES_ARRAY[$i]="$file_name"
-                                
-                                if [ "$file_size_bytes" -ge 1073741824 ]; then
-                                    size_fmt="$((file_size_bytes / 1073741824)).$(((file_size_bytes % 1073741824) * 10 / 1073741824)) GB"
-                                    echo "  $((i+1))) $file_name ($size_fmt)"
-                                elif [ "$file_size_bytes" -ge 1048576 ]; then
-                                    size_fmt="$((file_size_bytes / 1048576)) MB"
-                                    echo "  $((i+1))) $file_name ($size_fmt)"
-                                else
-                                    echo "  $((i+1))) $file_name ($file_size_bytes B)"
-                                fi
-                            done
-                            echo "  0) Volver / Cancel"
-                            
-                            read -p " Selecciona un archivo para descargar / Select a file to download [0-${#PURE_FILES_ARRAY[@]}]: " FILE_INDEX
-                            if [ "$FILE_INDEX" = "0" ]; then show_menu; return; fi
-                            if [[ "$FILE_INDEX" =~ ^[0-9]+$ ]] && [ "$FILE_INDEX" -ge 1 ] && [ "$FILE_INDEX" -le "${#PURE_FILES_ARRAY[@]}" ]; then
-                                SELECTED_FILE="${PURE_FILES_ARRAY[$((FILE_INDEX-1))]}"
-                                DOWNLOAD_URL="https://huggingface.co/${SELECTED_REPO}/resolve/main/${SELECTED_FILE}"
-                                
-                                echo "📥 Descargando / Downloading $SELECTED_FILE ..."
-                                mkdir -p ~/.cache/hivebear/models
-                                curl -L -C - -o ~/.cache/hivebear/models/"$SELECTED_FILE" "$DOWNLOAD_URL"
-                                echo "✅ Descarga completada / Download complete."
-                            else
-                                echo "❌ Selección cancelada o inválida / Selection cancelled or invalid."
-                            fi
-                        fi
-                    else
-                        echo "❌ Selección cancelada o inválida / Selection cancelled or invalid."
-                    fi
-                fi
-            fi
-            read -p "Presiona Enter para continuar / Press Enter to continue..."
-            show_menu
-            ;;
-        10)
-            if [ "$LANG_MODE" = "ES" ]; then
-                echo "📦 Modelos descargados en ~/.cache/hivebear/models/ :"
-            else
-                echo "📦 Downloaded models in ~/.cache/hivebear/models/ :"
-            fi
-            echo ""
-            
-            if [ ! -d "$HOME/.cache/hivebear/models" ] || [ -z "$(ls -A "$HOME/.cache/hivebear/models")" ]; then
-                if [ "$LANG_MODE" = "ES" ]; then
-                    echo "ℹ️ No hay modelos descargados."
-                else
-                    echo "ℹ️ No models downloaded."
-                fi
-            else
-                mapfile -t LOCAL_MODELS < <(ls -1 "$HOME/.cache/hivebear/models/")
-                for i in "${!LOCAL_MODELS[@]}"; do
-                    size=$(du -h "$HOME/.cache/hivebear/models/${LOCAL_MODELS[$i]}" | cut -f1)
-                    echo "  $((i+1))) ${LOCAL_MODELS[$i]} ($size)"
-                done
-                
-                echo ""
-                if [ "$LANG_MODE" = "ES" ]; then
-                    echo "  0) Volver al menú principal"
-                    read -p " Escribe el número del modelo que deseas BORRAR [0-${#LOCAL_MODELS[@]}]: " DEL_INDEX
-                else
-                    echo "  0) Back to main menu"
-                    read -p " Enter the number of the model you want to DELETE [0-${#LOCAL_MODELS[@]}]: " DEL_INDEX
-                fi
-                
-                if [ "$DEL_INDEX" = "0" ] || [ -z "$DEL_INDEX" ]; then
-                    show_menu
-                    return
-                elif [[ "$DEL_INDEX" =~ ^[0-9]+$ ]] && [ "$DEL_INDEX" -ge 1 ] && [ "$DEL_INDEX" -le "${#LOCAL_MODELS[@]}" ]; then
-                    FILE_TO_DEL="${LOCAL_MODELS[$((DEL_INDEX-1))]}"
-                    if [ "$LANG_MODE" = "ES" ]; then
-                        read -p " ⚠️ ¿Estás seguro de borrar $FILE_TO_DEL? (s/n): " confirm
-                        if [[ "$confirm" == [sS]* ]]; then
-                            rm -f "$HOME/.cache/hivebear/models/$FILE_TO_DEL"
-                            echo "✅ Modelo borrado."
-                        else
-                            echo "❌ Cancelado."
-                        fi
-                    else
-                        read -p " ⚠️ Are you sure you want to delete $FILE_TO_DEL? (y/n): " confirm
-                        if [[ "$confirm" == [yY]* ]]; then
-                            rm -f "$HOME/.cache/hivebear/models/$FILE_TO_DEL"
-                            echo "✅ Model deleted."
-                        else
-                            echo "❌ Cancelled."
-                        fi
-                    fi
-                fi
-            fi
-            echo ""
-            read -p "Presiona Enter para continuar / Press Enter to continue..."
-            show_menu
-            ;;
-        11)
-            if [ "$LANG_MODE" = "ES" ]; then
-                echo "🔄 Buscando actualizaciones de TermuxHiveBear..."
-            else
-                echo "🔄 Checking for TermuxHiveBear updates..."
-            fi
-            SCRIPT_PARENT="$(dirname "$(realpath "$0" 2>/dev/null || echo "$0")")"
-            if [ -d "$SCRIPT_PARENT/.git" ]; then
-                (cd "$SCRIPT_PARENT" && git pull && bash install.sh)
-            else
-                curl -fsSL https://raw.githubusercontent.com/kuromi04/TermuxHiveBear/refs/heads/main/install.sh | bash
-            fi
-            echo ""
-            read -p " Pulsa ENTER para continuar / Press ENTER to continue..."
-            show_menu
-            ;;
-        12)
-            CONFIG_FILE="$HOME/.config/hivebear/config.toml"
-            if [ ! -f "$CONFIG_FILE" ]; then
-                hivebear config reset >/dev/null 2>&1 || true
-            elif grep -Eq "34\.66\.188\.245|http://34\.63\.209\.220" "$CONFIG_FILE" 2>/dev/null; then
-                sed -i 's|http://34\.66\.188\.245|https://34-63-209-220.sslip.io|g' "$CONFIG_FILE" 2>/dev/null || true
-                sed -i 's|http://34\.63\.209\.220|https://34-63-209-220.sslip.io|g' "$CONFIG_FILE" 2>/dev/null || true
-                sed -i 's|34\.66\.188\.245|34-63-209-220.sslip.io|g' "$CONFIG_FILE" 2>/dev/null || true
-            fi
+# ---- Banner ----------------------------------------------------------------
+show_banner() {
+    clear
+    hr
+    echo -e "${C_CYAN} 🐻 Termux${C_YEL}HiveBear ${C_WHT}- $(t 'Menú Interactivo' 'Interactive Menu') ${C_DIM}by kuromi04${C_RST}"
+    hr
+    # Estado rápido
+    local srv mesh_ram models
+    if pgrep -f "hivebear serve" >/dev/null 2>&1; then
+        srv="${C_GRN}●$(t ' API activa' ' API running')${C_RST}"
+    else
+        srv="${C_DIM}○$(t ' API detenida' ' API stopped')${C_RST}"
+    fi
+    models=0
+    if list_models; then models=${#LOCAL_MODELS[@]}; fi
+    mesh_ram=$(awk '/MemAvailable/ {printf "%d", $2/1024}' /proc/meminfo 2>/dev/null)
+    echo -e " $srv  ${C_DIM}|${C_RST} 📦 $models $(t 'modelos' 'models')  ${C_DIM}|${C_RST} 🧠 ${mesh_ram:-?} MB $(t 'libres' 'free')"
+    hr
+}
 
-            if [ "$LANG_MODE" = "ES" ]; then
-                echo "🕸️ Opciones de Red Mesh P2P:"
-                echo " 1. Chatear con tu PC vía WiFi LAN (Directo IP: 192.168.0.4:7878)"
-                echo " 2. Chatear con auto-detección P2P en WiFi (UDP 7877)"
-                echo " 3. Prestar CPU a la red (contribute)"
-                echo " 4. Ver estado de la red (status)"
-                echo " 5. Compartir modelo vía web (share)"
-                echo " 6. ⚖️ Ver Ranking Karma en vivo (https://34-63-209-220.sslip.io)"
-                echo " 0. Volver al menú principal"
-                read -p " Elige una opción: " sub_choice
-                case $sub_choice in
-                    0) show_menu; return ;;
-                    1)
-                        read -p " Ingresa la IP de tu PC [Enter para 192.168.0.4:7878]: " CUSTOM_IP
-                        if [ -z "$CUSTOM_IP" ]; then
-                            TARGET_ADDR="192.168.0.4:7878"
-                        elif [[ "$CUSTOM_IP" == *":"* ]]; then
-                            TARGET_ADDR="$CUSTOM_IP"
-                        else
-                            TARGET_ADDR="$CUSTOM_IP:7878"
-                        fi
-                        echo -e "\e[1;36m🔗 Conectando a $TARGET_ADDR vía QUIC...\e[0m"
-                        RUST_LOG=error hivebear mesh run "remote_model" --peer "$TARGET_ADDR"
-                        read -p "Presiona Enter para continuar..."
-                        ;;
-                    2)
-                        echo -e "\e[1;36m🔍 Buscando nodos en tu WiFi local (UDP 7877)...\e[0m"
-                        RUST_LOG=error hivebear mesh run "remote_model"
-                        read -p "Presiona Enter para continuar..."
-                        ;;
-                    3)
-                        FIRST_MOD=$(ls -1 $HOME/.cache/hivebear/models/ 2>/dev/null | grep gguf | head -n1)
-                        if [ -n "$FIRST_MOD" ]; then
-                            hivebear contribute --port 7882 --model "$HOME/.cache/hivebear/models/$FIRST_MOD"
-                        else
-                            hivebear contribute --port 7882
-                        fi
-                        ;;
-                    4) 
-                        hivebear mesh status
-                        read -p "Presiona Enter..." 
-                        ;;
-                    5) hivebear share ;;
-                    6)
-                        echo -e "\e[1;33m⚖️ Consultando Coordinador HTTPS (https://34-63-209-220.sslip.io/dashboard)...\e[0m"
-                        curl -fsSL "https://34-63-209-220.sslip.io/dashboard" || echo "Error al consultar el coordinador"
-                        echo ""
-                        read -p "Presiona Enter para continuar..."
-                        ;;
-                    *) echo "Opción inválida" ;;
-                esac
-            else
-                echo "🕸️ P2P Mesh Network Options:"
-                echo " 1. Chat with your PC via WiFi LAN (Direct IP: 192.168.0.4:7878)"
-                echo " 2. Chat using P2P auto-discovery on WiFi (UDP 7877)"
-                echo " 3. Share CPU with network (contribute)"
-                echo " 4. View network status (status)"
-                echo " 5. Share model via web link (share)"
-                echo " 0. Back to main menu"
-                read -p " Choose an option: " sub_choice
-                case $sub_choice in
-                    0) show_menu; return ;;
-                    1)
-                        read -p " Enter your PC IP [Enter for 192.168.0.4:7878]: " CUSTOM_IP
-                        if [ -z "$CUSTOM_IP" ]; then
-                            TARGET_ADDR="192.168.0.4:7878"
-                        elif [[ "$CUSTOM_IP" == *":"* ]]; then
-                            TARGET_ADDR="$CUSTOM_IP"
-                        else
-                            TARGET_ADDR="$CUSTOM_IP:7878"
-                        fi
-                        echo -e "\e[1;36m🔗 Connecting to $TARGET_ADDR via QUIC...\e[0m"
-                        RUST_LOG=error hivebear mesh run "remote_model" --peer "$TARGET_ADDR"
-                        read -p "Press Enter to continue..."
-                        ;;
-                    2)
-                        echo -e "\e[1;36m🔍 Discovering nodes on local WiFi (UDP 7877)...\e[0m"
-                        RUST_LOG=error hivebear mesh run "remote_model"
-                        read -p "Press Enter to continue..."
-                        ;;
-                    3)
-                        FIRST_MOD=$(ls -1 $HOME/.cache/hivebear/models/ 2>/dev/null | grep gguf | head -n1)
-                        if [ -n "$FIRST_MOD" ]; then
-                            hivebear contribute --port 7882 --model "$HOME/.cache/hivebear/models/$FIRST_MOD"
-                        else
-                            hivebear contribute --port 7882
-                        fi
-                        ;;
-                    4) 
-                        hivebear mesh status
-                        read -p "Press Enter..." 
-                        ;;
-                    5) hivebear share ;;
-                    *) echo "Invalid option" ;;
-                esac
-            fi
-            read -p "Presiona Enter para continuar / Press Enter to continue..."
-            show_menu
-            ;;
-        0)
-            if [ "$LANG_MODE" = "ES" ]; then
-                echo "👋 ¡Hasta luego! Gracias por usar la red P2P."
-                echo "✨ Sistema ensamblado y sellado por: kuromi04 ✨"
-            else
-                echo "👋 Goodbye! Thanks for using the P2P network."
-                echo "✨ System built & sealed by: kuromi04 ✨"
-            fi
-            exit 0
-            ;;
-        *)
-            echo "❌ Opción no válida / Invalid option."
-            sleep 1
-            show_menu
-            ;;
+# ---- Acciones --------------------------------------------------------------
+action_chat() {
+    need_hivebear || { pause; return; }
+    if pick_model; then
+        RUST_LOG=error hivebear run "$SELECTED_PATH"
+    else
+        err "Selección cancelada o inválida." "Selection cancelled or invalid."
+        pause
+    fi
+}
+
+action_serve() {
+    need_hivebear || { pause; return; }
+    say "🌐 Iniciando API en http://localhost:11434 (Ctrl+C para detener)..." "🌐 Starting API on http://localhost:11434 (Ctrl+C to stop)..."
+    RUST_LOG=error hivebear serve
+    pause
+}
+
+action_stop() {
+    local pids
+    pids=$(pgrep -f "hivebear serve")
+    if [ -n "$pids" ]; then
+        # shellcheck disable=SC2086
+        kill $pids 2>/dev/null || kill -9 $pids 2>/dev/null
+        ok "Servidor API detenido." "API server stopped."
+    else
+        info "No hay ningún servidor API ejecutándose." "No API server is running."
+    fi
+    pause
+}
+
+action_hardware() {
+    local total free
+    total=$(awk '/MemTotal/ {printf "%d", $2/1024}' /proc/meminfo)
+    free=$(awk '/MemAvailable/ {printf "%d", $2/1024}' /proc/meminfo)
+    [ -z "$free" ] && free=$(awk '/MemFree/ {printf "%d", $2/1024}' /proc/meminfo)
+    hr
+    echo -e " 🧠 RAM: ${C_WHT}${total} MB${C_RST} $(t 'total' 'total') | ${C_GRN}${free} MB${C_RST} $(t 'disponibles' 'available')"
+    hr
+    say "🟢 Pequeños (< 2GB): Qwen 2.5 0.5B (~398MB), TinyLlama 1.1B (~637MB), Gemma 2B (~1.5GB)" \
+        "🟢 Small (< 2GB): Qwen 2.5 0.5B (~398MB), TinyLlama 1.1B (~637MB), Gemma 2B (~1.5GB)"
+    if [ "$free" -gt 3000 ]; then
+        say "🔥 Medianos (recomendados): Llama 3 8B (~4.7GB), Mistral 7B (~4.1GB), Qwen 2.5 7B (~4.2GB)" \
+            "🔥 Medium (recommended): Llama 3 8B (~4.7GB), Mistral 7B (~4.1GB), Qwen 2.5 7B (~4.2GB)"
+    else
+        info "Sin RAM suficiente para 7B-8B (~4GB libres)." "Not enough RAM for 7B-8B (~4GB free)."
+    fi
+    if [ "$free" -gt 8000 ]; then
+        say "🚀 Grandes: Qwen 2.5 14B (~8.5GB), Mixtral 8x7B (~26GB)" "🚀 Large: Qwen 2.5 14B (~8.5GB), Mixtral 8x7B (~26GB)"
+    fi
+    echo ""
+    say "💡 Búscalos en «Modelos → Buscar en HuggingFace»." "💡 Find them in «Models → Search HuggingFace»."
+    pause
+}
+
+action_storage() {
+    hr
+    if [ -d "$MODELS_DIR" ]; then
+        echo -e " 💾 $(t 'Almacenamiento total' 'Total storage'): ${C_WHT}$(du -sh "$MODELS_DIR" | cut -f1)${C_RST}"
+        echo ""
+        if list_models; then print_models; else info "Sin modelos." "No models."; fi
+    else
+        echo " 💾 0 B"
+    fi
+    hr
+    pause
+}
+
+action_download_default() {
+    download_default && ok "Modelo verificado/descargado." "Model verified/downloaded."
+    pause
+}
+
+action_search_hf() {
+    local term
+    say "🔍 Buscador HuggingFace (vacío = volver)" "🔍 HuggingFace search (blank = back)"
+    ask "Término (ej. DeepSeek, Mistral): " "Search term (e.g. DeepSeek, Mistral): " term
+    [ -z "$term" ] && return
+    if ! command -v jq >/dev/null 2>&1; then
+        info "Instalando jq..." "Installing jq..."
+        pkg install -y jq || { err "No se pudo instalar jq." "Could not install jq."; pause; return; }
+    fi
+    say "⏳ Buscando..." "⏳ Searching..."
+    local ids
+    ids=$(curl -fsS "https://huggingface.co/api/models?search=${term}+gguf&sort=downloads&direction=-1&limit=8" | jq -r '.[].modelId')
+    if [ -z "$ids" ]; then err "Sin resultados." "No results."; pause; return; fi
+    local repos i
+    mapfile -t repos <<< "$ids"
+    for i in "${!repos[@]}"; do printf "  ${C_CYAN}%2d)${C_RST} %s\n" "$((i+1))" "${repos[$i]}"; done
+    echo -e "  ${C_CYAN} 0)${C_RST} $(t 'Cancelar' 'Cancel')"
+    local ri
+    ask "Repositorio: " "Repository: " ri
+    if ! [[ "$ri" =~ ^[0-9]+$ ]] || [ "$ri" -lt 1 ] || [ "$ri" -gt "${#repos[@]}" ]; then return; fi
+    local repo="${repos[$((ri-1))]}"
+    say "⏳ Buscando archivos GGUF en $repo..." "⏳ Looking for GGUF files in $repo..."
+    local files
+    files=$(curl -fsS "https://huggingface.co/api/models/${repo}/tree/main" | jq -r '.[] | select(.type=="file" and (.path|endswith(".gguf"))) | "\(.path)|\(.size)"')
+    if [ -z "$files" ]; then err "Sin archivos .gguf." "No .gguf files."; pause; return; fi
+    local fl names=() line name bytes human
+    mapfile -t fl <<< "$files"
+    for i in "${!fl[@]}"; do
+        name="${fl[$i]%%|*}"; bytes="${fl[$i]##*|}"
+        names+=("$name")
+        human=$(numfmt --to=iec --suffix=B "$bytes" 2>/dev/null || echo "${bytes} B")
+        printf "  ${C_CYAN}%2d)${C_RST} %s ${C_DIM}(%s)${C_RST}\n" "$((i+1))" "$name" "$human"
+    done
+    echo -e "  ${C_CYAN} 0)${C_RST} $(t 'Cancelar' 'Cancel')"
+    local fi_
+    ask "Archivo a descargar: " "File to download: " fi_
+    if ! [[ "$fi_" =~ ^[0-9]+$ ]] || [ "$fi_" -lt 1 ] || [ "$fi_" -gt "${#names[@]}" ]; then return; fi
+    local sel="${names[$((fi_-1))]}"
+    mkdir -p "$MODELS_DIR"
+    say "📥 Descargando $sel..." "📥 Downloading $sel..."
+    if curl -L -C - -o "$MODELS_DIR/$sel" "https://huggingface.co/${repo}/resolve/main/${sel}"; then
+        ok "Descarga completada." "Download complete."
+    else
+        err "Falló la descarga." "Download failed."
+    fi
+    pause
+}
+
+action_delete_model() {
+    if ! list_models; then info "No hay modelos descargados." "No models downloaded."; pause; return; fi
+    say "🗑️ Modelos en $MODELS_DIR:" "🗑️ Models in $MODELS_DIR:"
+    print_models
+    echo -e "  ${C_CYAN} 0)${C_RST} $(t 'Volver' 'Back')"
+    local idx confirm
+    ask "Número a BORRAR: " "Number to DELETE: " idx
+    if [[ "$idx" =~ ^[0-9]+$ ]] && [ "$idx" -ge 1 ] && [ "$idx" -le "${#LOCAL_MODELS[@]}" ]; then
+        local f="${LOCAL_MODELS[$((idx-1))]}"
+        ask "⚠️ ¿Borrar $f? (s/n): " "⚠️ Delete $f? (y/n): " confirm
+        if [[ "$confirm" == [sSyY]* ]]; then
+            rm -f "$MODELS_DIR/$f" && ok "Modelo borrado." "Model deleted."
+        else
+            info "Cancelado." "Cancelled."
+        fi
+        pause
+    fi
+}
+
+action_update() {
+    say "🔄 Buscando actualizaciones..." "🔄 Checking for updates..."
+    local parent
+    parent="$(dirname "$(realpath "$0" 2>/dev/null || echo "$0")")"
+    if [ -d "$parent/.git" ]; then
+        (cd "$parent" && git pull && bash install.sh)
+    else
+        curl -fsSL https://raw.githubusercontent.com/kuromi04/TermuxHiveBear/refs/heads/main/install.sh | bash
+    fi
+    pause
+}
+
+toggle_lang() {
+    if [ "$LANG_MODE" = "ES" ]; then LANG_MODE="EN"; else LANG_MODE="ES"; fi
+    save_state
+}
+
+# ---- Mesh ------------------------------------------------------------------
+fix_mesh_config() {
+    local cfg="$STATE_DIR/config.toml"
+    if [ ! -f "$cfg" ]; then
+        hivebear config reset >/dev/null 2>&1
+    elif grep -Eq "34\.66\.188\.245|http://34\.63\.209\.220" "$cfg" 2>/dev/null; then
+        sed -i -e 's|http://34\.66\.188\.245|https://34-63-209-220.sslip.io|g' \
+               -e 's|http://34\.63\.209\.220|https://34-63-209-220.sslip.io|g' \
+               -e 's|34\.66\.188\.245|34-63-209-220.sslip.io|g' "$cfg" 2>/dev/null
+    fi
+}
+
+normalize_addr() { # $1 -> host:puerto
+    case "$1" in
+        *:*) echo "$1" ;;
+        *)   echo "$1:$MESH_PORT" ;;
     esac
 }
 
-show_menu
+mesh_chat_lan() {
+    local default="${PC_ADDR:-192.168.0.4:$MESH_PORT}" input
+    ask "IP de tu PC [Enter = $default]: " "Your PC IP [Enter = $default]: " input
+    PC_ADDR="$(normalize_addr "${input:-$default}")"
+    save_state
+    echo -e "${C_CYAN}🔗 $(t 'Conectando a' 'Connecting to') $PC_ADDR (QUIC)...${C_RST}"
+    RUST_LOG=error hivebear mesh run "remote_model" --peer "$PC_ADDR"
+    pause
+}
+
+mesh_menu() {
+    need_hivebear || { pause; return; }
+    fix_mesh_config
+    while true; do
+        show_banner
+        echo -e " ${C_WHT}🕸️  $(t 'Red Mesh P2P' 'P2P Mesh Network')${C_RST}"
+        [ -n "$PC_ADDR" ] && echo -e " ${C_DIM}$(t 'Última PC' 'Last PC'): $PC_ADDR${C_RST}"
+        echo ""
+        echo -e " ${C_CYAN}1)${C_RST} 💬 $(t 'Chatear con tu PC (WiFi LAN, IP directa)' 'Chat with your PC (WiFi LAN, direct IP)')"
+        echo -e " ${C_CYAN}2)${C_RST} 🔍 $(t 'Chatear con auto-detección P2P (UDP 7877)' 'Chat with P2P auto-discovery (UDP 7877)')"
+        echo -e " ${C_CYAN}3)${C_RST} 🤝 $(t 'Prestar CPU a la red (contribute)' 'Share CPU with the network (contribute)')"
+        echo -e " ${C_CYAN}4)${C_RST} 📡 $(t 'Estado de la red' 'Network status')"
+        echo -e " ${C_CYAN}5)${C_RST} 🔗 $(t 'Compartir modelo vía web (share)' 'Share model via web link (share)')"
+        echo -e " ${C_CYAN}6)${C_RST} ⚖️  $(t 'Ranking Karma en vivo' 'Live Karma ranking')"
+        echo -e " ${C_CYAN}0)${C_RST} ↩️  $(t 'Volver' 'Back')"
+        hr
+        local c
+        ask "Opción: " "Option: " c
+        case "$c" in
+            1) mesh_chat_lan ;;
+            2)
+                echo -e "${C_CYAN}🔍 $(t 'Buscando nodos en tu WiFi...' 'Discovering nodes on local WiFi...')${C_RST}"
+                RUST_LOG=error hivebear mesh run "remote_model"
+                pause ;;
+            3)
+                local first=""
+                list_models && first="$(printf '%s\n' "${LOCAL_MODELS[@]}" | grep -m1 -i '\.gguf$')"
+                if [ -n "$first" ]; then
+                    hivebear contribute --port 7882 --model "$MODELS_DIR/$first"
+                else
+                    hivebear contribute --port 7882
+                fi
+                pause ;;
+            4) hivebear mesh status; pause ;;
+            5) hivebear share; pause ;;
+            6)
+                curl -fsSL "$COORDINATOR_URL/dashboard" || err "No se pudo consultar el coordinador." "Could not reach the coordinator."
+                pause ;;
+            0|"") return ;;
+            *) err "Opción inválida." "Invalid option."; sleep 1 ;;
+        esac
+    done
+}
+
+# ---- Submenús --------------------------------------------------------------
+models_menu() {
+    while true; do
+        show_banner
+        echo -e " ${C_WHT}📦 $(t 'Modelos' 'Models')${C_RST}"
+        echo ""
+        echo -e " ${C_CYAN}1)${C_RST} 🔍 $(t 'Buscar y descargar (HuggingFace)' 'Search and download (HuggingFace)')"
+        echo -e " ${C_CYAN}2)${C_RST} 📥 $(t 'Descargar / verificar Qwen 2.5 0.5B' 'Download / verify Qwen 2.5 0.5B')"
+        echo -e " ${C_CYAN}3)${C_RST} 🗑️  $(t 'Gestionar / borrar modelos' 'Manage / delete models')"
+        echo -e " ${C_CYAN}4)${C_RST} 💾 $(t 'Almacenamiento usado' 'Storage used')"
+        echo -e " ${C_CYAN}0)${C_RST} ↩️  $(t 'Volver' 'Back')"
+        hr
+        local c
+        ask "Opción: " "Option: " c
+        case "$c" in
+            1) action_search_hf ;;
+            2) action_download_default ;;
+            3) action_delete_model ;;
+            4) action_storage ;;
+            0|"") return ;;
+            *) err "Opción inválida." "Invalid option."; sleep 1 ;;
+        esac
+    done
+}
+
+system_menu() {
+    while true; do
+        show_banner
+        echo -e " ${C_WHT}⚙️  $(t 'Sistema' 'System')${C_RST}"
+        echo ""
+        echo -e " ${C_CYAN}1)${C_RST} 📊 $(t 'Hardware y recomendaciones' 'Hardware and recommendations')"
+        echo -e " ${C_CYAN}2)${C_RST} ❓ $(t 'Ayuda de HiveBear' 'HiveBear help')"
+        echo -e " ${C_CYAN}3)${C_RST} 🔄 $(t 'Actualizar TermuxHiveBear' 'Update TermuxHiveBear')"
+        echo -e " ${C_CYAN}4)${C_RST} 🌐 $(t 'Cambiar idioma / Switch to English' 'Switch language / Cambiar a Español')"
+        echo -e " ${C_CYAN}0)${C_RST} ↩️  $(t 'Volver' 'Back')"
+        hr
+        local c
+        ask "Opción: " "Option: " c
+        case "$c" in
+            1) action_hardware ;;
+            2) hivebear --help; pause ;;
+            3) action_update ;;
+            4) toggle_lang ;;
+            0|"") return ;;
+            *) err "Opción inválida." "Invalid option."; sleep 1 ;;
+        esac
+    done
+}
+
+# ---- Menú principal --------------------------------------------------------
+main_menu() {
+    while true; do
+        show_banner
+        echo -e " ${C_CYAN}1)${C_RST} 💬 $(t 'Chat interactivo (elegir modelo)' 'Interactive chat (pick a model)')"
+        echo -e " ${C_CYAN}2)${C_RST} 🕸️  $(t 'Red Mesh P2P (chatear con tu PC / compartir CPU)' 'P2P Mesh (chat with your PC / share CPU)')"
+        echo -e " ${C_CYAN}3)${C_RST} 🌐 $(t 'Iniciar servidor API (OpenAI / Ollama)' 'Start API server (OpenAI / Ollama)')"
+        echo -e " ${C_CYAN}4)${C_RST} 🛑 $(t 'Detener servidor API' 'Stop API server')"
+        echo -e " ${C_CYAN}5)${C_RST} 📦 $(t 'Modelos (buscar, descargar, borrar)' 'Models (search, download, delete)')"
+        echo -e " ${C_CYAN}6)${C_RST} ⚙️  $(t 'Sistema (hardware, ayuda, actualizar, idioma)' 'System (hardware, help, update, language)')"
+        echo -e " ${C_CYAN}0)${C_RST} ❌ $(t 'Salir' 'Exit')"
+        hr
+        local c
+        ask "Selecciona una opción: " "Select an option: " c
+        case "$c" in
+            1) action_chat ;;
+            2) mesh_menu ;;
+            3) action_serve ;;
+            4) action_stop ;;
+            5) models_menu ;;
+            6) system_menu ;;
+            0|q|Q)
+                echo ""
+                say "👋 ¡Hasta luego! ✨ Sellado por kuromi04 ✨" "👋 Goodbye! ✨ Sealed by kuromi04 ✨"
+                exit 0 ;;
+            *) err "Opción no válida." "Invalid option."; sleep 1 ;;
+        esac
+    done
+}
+
+# Ctrl+C detiene solo el comando hijo (chat/serve) y vuelve al menú
+trap 'echo' INT
+load_state
+main_menu

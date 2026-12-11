@@ -1,0 +1,50 @@
+name: Termux CLI (aarch64-linux-android)
+
+# Compila solo el CLI para Termux, sin el resto de release.yml (desktop, etc.).
+# Ejecutar a mano desde la pestaña Actions o se lanza al tocar el CLI/mesh.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "crates/hivebear-cli/**"
+      - "crates/hivebear-mesh/**"
+      - "Cargo.lock"
+      - ".github/workflows/termux-cli.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+
+      - name: Setup Android NDK
+        id: setup-ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r26b
+
+      - name: Add target and cargo-ndk
+        run: |
+          rustup target add aarch64-linux-android
+          cargo install cargo-ndk --locked
+
+      - name: Build
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: cargo ndk -t arm64-v8a --platform 24 build --release -p hivebear-cli
+
+      - name: Package
+        run: |
+          cd target/aarch64-linux-android/release
+          tar czf "$GITHUB_WORKSPACE/hivebear-aarch64-linux-android.tar.gz" hivebear
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: hivebear-termux-aarch64
+          path: hivebear-aarch64-linux-android.tar.gz
