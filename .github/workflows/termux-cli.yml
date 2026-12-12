@@ -9,6 +9,8 @@ on:
     paths:
       - "crates/hivebear-cli/**"
       - "crates/hivebear-mesh/**"
+      - "crates/hivebear-inference/**"
+      - "crates/hivebear-core/**"
       - "Cargo.lock"
       - ".github/workflows/termux-cli.yml"
 
