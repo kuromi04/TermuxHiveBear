@@ -2456,7 +2456,22 @@ async fn cmd_mesh_run(
                         let mut tokens_received: u64 = 0;
                         let mut showed_loading = false;
                         loop {
-                            match transport.recv().await {
+                            let recv_res = match tokio::time::timeout(
+                                std::time::Duration::from_secs(90),
+                                transport.recv(),
+                            )
+                            .await
+                            {
+                                Ok(r) => r,
+                                Err(_) => {
+                                    eprintln!(
+                                        "\n{}: the peer did not answer in 90s (is `hivebear contribute` running on the PC with a model loaded?).",
+                                        "Timeout".red()
+                                    );
+                                    break;
+                                }
+                            };
+                            match recv_res {
                                 Ok((
                                     _from,
                                     hivebear_mesh::transport::protocol::MeshMessage::InferenceToken {

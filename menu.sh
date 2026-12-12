@@ -100,10 +100,86 @@ download_default() {
 }
 
 # ---- Banner ----------------------------------------------------------------
+BANNER_ANIMATED=0
+BEAR_ART=(
+"   ▄█▀▀▀█▄▄▄▄▄█▀▀▀█▄   "
+"   █▌ ▄▄▄     ▄▄▄ ▐█   "
+"   ▀█ ▀█▀  ▲  ▀█▀ █▀   "
+"    ▀█▄   ▐█▌   ▄█▀    "
+"      ▀█▄ ▀▀▀ ▄█▀      "
+"        ▀█▄▄▄█▀        "
+)
+# Letras 3D (estilo extruido). Cada letra: 6 filas.
+declare -A GLYPH
+GLYPH[H]="██╗  ██╗|██║  ██║|███████║|██╔══██║|██║  ██║|╚═╝  ╚═╝"
+GLYPH[I]="██╗|██║|██║|██║|██║|╚═╝"
+GLYPH[V]="██╗   ██╗|██║   ██║|██║   ██║|╚██╗ ██╔╝| ╚████╔╝ |  ╚═══╝  "
+GLYPH[E]="███████╗|██╔════╝|█████╗  |██╔══╝  |███████╗|╚══════╝"
+GLYPH[B]="██████╗ |██╔══██╗|██████╔╝|██╔══██╗|██████╔╝|╚═════╝ "
+GLYPH[A]=" █████╗ |██╔══██╗|███████║|██╔══██║|██║  ██║|╚═╝  ╚═╝"
+GLYPH[R]="██████╗ |██╔══██╗|██████╔╝|██╔══██╗|██║  ██║|╚═╝  ╚═╝"
+
+# render_word PALABRA -> imprime 6 filas en la variable global WORD_ROWS
+render_word() {
+    local word="$1" r i ch parts
+    WORD_ROWS=("" "" "" "" "" "")
+    for ((i=0; i<${#word}; i++)); do
+        ch="${word:i:1}"
+        IFS='|' read -r -a parts <<< "${GLYPH[$ch]}"
+        for r in 0 1 2 3 4 5; do WORD_ROWS[r]+="${parts[r]} "; done
+    done
+}
+
+# colorea: relleno █ brillante, extrusión (╗║╝╚═╔) en sombra => efecto 3D
+# $1=fila  $2=color relleno (256)  $3=color sombra (256)
+shade_row() {
+    printf '%s' "$1" | sed -e "s/█\+/\x1b[1;38;5;$2m&\x1b[0m/g" \
+        -e "s/[╗║╝╚═╔]\+/\x1b[38;5;$3m&\x1b[0m/g"
+}
+
+banner_delay() { [ "$BANNER_ANIMATED" = "0" ] && sleep "$1" 2>/dev/null; return 0; }
+
+draw_logo() {
+    local cols pad row half left right
+    cols=$(tput cols 2>/dev/null || echo 60)
+    # --- Oso (mitad cian / mitad dorado) ---
+    for row in "${BEAR_ART[@]}"; do
+        half=$(( ${#row} / 2 ))
+        left="${row:0:half}"; right="${row:half}"
+        printf '%*s' $(( (cols - ${#row}) / 2 > 0 ? (cols - ${#row}) / 2 : 0 )) ''
+        printf '\033[1;38;5;51m%s\033[1;38;5;214m%s\033[0m\n' "$left" "$right"
+        banner_delay 0.04
+    done
+    echo ""
+    # --- Título 3D ---
+    local rows=() i
+    if [ "$cols" -ge 66 ]; then
+        render_word HIVE;  local h=("${WORD_ROWS[@]}")
+        render_word BEAR;  local b=("${WORD_ROWS[@]}")
+        for i in 0 1 2 3 4 5; do
+            printf '%*s' 2 ''
+            shade_row "${h[i]}" 214 130
+            printf ' '
+            shade_row "${b[i]}" 51 31
+            echo ""
+            banner_delay 0.05
+        done
+    else
+        render_word HIVE; for i in 0 1 2 3 4 5; do printf ' '; shade_row "${WORD_ROWS[i]}" 214 130; echo ""; banner_delay 0.05; done
+        render_word BEAR; for i in 0 1 2 3 4 5; do printf ' '; shade_row "${WORD_ROWS[i]}" 51 31; echo ""; banner_delay 0.05; done
+    fi
+    echo -e "${C_CYAN}  ▌ ${C_WHT}Termux${C_YEL}HiveBear ${C_DIM}• $(t 'Inferencia IA P2P descentralizada' 'Decentralized P2P AI inference') • by kuromi04${C_RST}"
+}
+
 show_banner() {
     clear
-    hr
-    echo -e "${C_CYAN} 🐻 Termux${C_YEL}HiveBear ${C_WHT}- $(t 'Menú Interactivo' 'Interactive Menu') ${C_DIM}by kuromi04${C_RST}"
+    # Primera vez: animación; pulsa cualquier tecla para saltarla
+    if [ "$BANNER_ANIMATED" = "0" ]; then
+        if read -r -s -n 1 -t 0.01 _; then BANNER_ANIMATED=1; fi
+    fi
+    draw_logo
+    BANNER_ANIMATED=1
+    echo -e "${C_DIM}  HIVE: ${C_GRN}ACTIVE${C_DIM} | NODE: ${C_GRN}ONLINE${C_DIM} | P2P: ${C_CYAN}READY${C_RST}"
     hr
     # Estado rápido
     local srv mesh_ram models
@@ -264,7 +340,7 @@ action_update() {
     local parent
     parent="$(dirname "$(realpath "$0" 2>/dev/null || echo "$0")")"
     if [ -d "$parent/.git" ]; then
-        (cd "$parent" && git pull && bash install.sh)
+        (cd "$parent" && { git pull --ff-only || git pull --rebase --autostash; } && bash install.sh)
     else
         curl -fsSL https://raw.githubusercontent.com/kuromi04/TermuxHiveBear/refs/heads/main/install.sh | bash
     fi
