@@ -417,7 +417,25 @@ mesh_menu() {
             4) hivebear mesh status; pause ;;
             5) hivebear share; pause ;;
             6)
-                curl -fsSL "$COORDINATOR_URL/dashboard" || err "No se pudo consultar el coordinador." "Could not reach the coordinator."
+                local dash_json
+                if dash_json=$(curl -fsSL "$COORDINATOR_URL/dashboard" 2>/dev/null); then
+                    if command -v jq >/dev/null 2>&1; then
+                        echo ""
+                        echo -e " ${C_BOLD}${C_CYAN}⚖️  Ranking Karma en Vivo${C_RST}"
+                        echo -e " $(echo "$dash_json" | jq -r '"Activos: \(.total_active_nodes) | Dispositivos: \(.total_known_devices) | Karma total: +\(.total_karma_circulating) | Tokens: \(.total_tokens_served)"')"
+                        echo -e " ${C_DIM}──────────────────────────────────────────────────────────${C_RST}"
+                        echo "$dash_json" | jq -r '
+                            (.devices // [])
+                            | sort_by(-.karma, -.tokens_served)
+                            | .[:10][]
+                            | " \(if .online then "● ON " else "○ OFF" end) | +\(.karma) pts [\(.karma_tier)] | \(.tokens_served) tok | \(.device_name)"
+                        '
+                    else
+                        echo "$dash_json"
+                    fi
+                else
+                    err "No se pudo consultar el coordinador." "Could not reach the coordinator."
+                fi
                 pause ;;
             0|"") return ;;
             *) err "Opción inválida." "Invalid option."; sleep 1 ;;
@@ -497,6 +515,7 @@ main_menu() {
             6) system_menu ;;
             0|q|Q)
                 echo ""
+                jobs -p | xargs -r kill >/dev/null 2>&1 || true
                 say "👋 ¡Hasta luego! ✨ Sellado por kuromi04 ✨" "👋 Goodbye! ✨ Sealed by kuromi04 ✨"
                 exit 0 ;;
             *) err "Opción no válida." "Invalid option."; sleep 1 ;;
