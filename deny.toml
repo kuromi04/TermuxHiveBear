@@ -31,6 +31,7 @@ ignore = [
     "RUSTSEC-2025-0098",  # unic-ucd-version: unmaintained.
     "RUSTSEC-2025-0100",  # unic-ucd-ident: unmaintained.
     "RUSTSEC-2025-0119",  # number_prefix: unmaintained byte-size formatter (indicatif).
+    "RUSTSEC-2026-0620",  # curve25519-dalek 4.1.3: AVX-512 nightly-only bug; we build on stable/ARM64.
     "RUSTSEC-2026-0543",  # chrono: unmaintained notice.
 
     # ── bincode: unmaintained, and we use it directly for the mesh wire format ──
