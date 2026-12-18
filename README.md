@@ -16,7 +16,7 @@
 <p align="center">
   <a href="https://github.com/kuromi04/HiveBear"><img src="https://img.shields.io/badge/Core-kuromi04%2FHiveBear-f59e0b?style=for-the-badge&logo=github" alt="Core Repo" /></a>
   <a href="https://github.com/termux/termux-app/releases"><img src="https://img.shields.io/badge/Termux-Official%20GitHub-10b981?style=for-the-badge&logo=android" alt="Termux Official" /></a>
-  <a href="https://github.com/kuromi04/TermuxHiveBear"><img src="https://img.shields.io/badge/Version-v0.2.49-3b82f6?style=for-the-badge" alt="Version v0.2.49" /></a>
+  <a href="https://github.com/kuromi04/TermuxHiveBear"><img src="https://img.shields.io/badge/Version-v0.2.50-3b82f6?style=for-the-badge" alt="Version v0.2.50" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-zinc?style=for-the-badge" alt="MIT License" /></a>
 </p>
 
@@ -62,7 +62,7 @@ termuxhivebear
 ### 📲 Important Termux Requirement
 > ⚠️ **Always install Termux from GitHub Releases** ([termux/termux-app/releases](https://github.com/termux/termux-app/releases)). Do **not** use the legacy Play Store version, as its package repositories are deprecated.
 
-### ✨ What's New in `v0.2.49`
+### ✨ What's New in `v0.2.50`
 - **Single-Prompt Mesh Chat Fix:** `hivebear mesh run` now filters responses strictly by `session_id` and handles PC model-loading keepalives cleanly — your very first question answers immediately without needing to send it twice.
 - **`/attach <file>` Support:** Attach text/code/documents right from Termux in both local and Mesh chats.
 - **Global 4G/5G HTTPS Relay:** Automatic fallback to the Ed25519-authenticated HTTPS coordinator (`https://34-63-209-220.sslip.io`) when mobile carrier NAT blocks direct UDP.
@@ -91,7 +91,7 @@ termuxhivebear
 ### 📲 Requisito Importante de Termux
 > ⚠️ **Instala siempre Termux desde GitHub Releases** ([termux/termux-app/releases](https://github.com/termux/termux-app/releases)). **No** uses la versión antigua de Play Store porque sus repositorios están descontinuados.
 
-### ✨ Novedades en `v0.2.49`
+### ✨ Novedades en `v0.2.50`
 - **Chat Mesh corregido a la primera:** `hivebear mesh run` ahora filtra por `session_id` e ignora los *keepalives* de carga de modelo en PC, respondiendo siempre a tu primera pregunta sin tener que escribirla dos veces.
 - **Soporte `/attach <archivo>`:** Adjunta archivos de texto o código desde Termux tanto en chat local como en Mesh.
 - **Conectividad Global 4G/5G:** Respaldo automático por HTTPS Relay autenticado con Ed25519 (`https://34-63-209-220.sslip.io`) cuando tu operadora móvil bloquea UDP directo.
